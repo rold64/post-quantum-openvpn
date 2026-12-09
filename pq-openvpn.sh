@@ -6,6 +6,7 @@ readonly OPENVPN_REPO="OpenVPN/openvpn"
 readonly OPENSSL_REPO="openssl/openssl"
 readonly BASE_DIR="/opt/pq-openvpn"
 readonly OPENSSL_LINK="${BASE_DIR}/openssl"
+readonly OPENSSL_MODE_FILE="${BASE_DIR}/openssl.mode"
 readonly CONFIG_DIR="/etc/openvpn/server"
 readonly SERVER_CONFIG="${CONFIG_DIR}/server.conf"
 readonly SETTINGS_FILE="${CONFIG_DIR}/manager.env"
@@ -20,6 +21,10 @@ readonly TUN_IPV4="10.8.0.0/24"
 readonly TUN_IPV6="fd42:42:42:42::/64"
 readonly GROUP_NAME="nogroup"
 
+OPENSSL_MODE=""
+OPENSSL_BIN=""
+OPENSSL_LIB_DIR=""
+OPENSSL_VERSION=""
 PROFILE_DIR=""
 PROFILE_OWNER=""
 EASYRSA_BIN=""
@@ -109,7 +114,7 @@ install_prerequisites() {
         autoconf automake build-essential ca-certificates curl easy-rsa \
         libcap-ng-dev liblz4-dev liblzo2-dev libnl-genl-3-dev libpam0g-dev \
         libsystemd-dev libtool iproute2 iptables pkg-config python3 \
-        zlib1g-dev
+        openssl libssl-dev zlib1g-dev
     unset DEBIAN_FRONTEND
 
     command -v python3 >/dev/null 2>&1 || die "python3 was not installed."
@@ -131,14 +136,36 @@ release_metadata() {
     local prefix="$2"
     python3 - "$repo" "$prefix" <<'PY'
 import json
+import html
+import re
 import sys
 import urllib.request
 
 repo, prefix = sys.argv[1:3]
-request = urllib.request.Request(
-    f"https://api.github.com/repos/{repo}/releases/latest",
-    headers={"Accept": "application/vnd.github+json", "User-Agent": "pq-openvpn-builder"},
-)
+headers = {"Accept": "application/vnd.github+json", "User-Agent": "pq-openvpn-builder"}
+if repo == "openssl/openssl":
+    request = urllib.request.Request("https://openssl-library.org/source/", headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        page = response.read().decode("utf-8")
+    rows = re.findall(r"<tr\b[^>]*>.*?</tr>", page, re.I | re.S)
+    lts_versions = []
+    for row in rows:
+        text = html.unescape(re.sub(r"<[^>]+>", " ", row))
+        if not re.search(r"\bLTS\b", text, re.I):
+            continue
+        lts_versions.extend(re.findall(r"openssl-(\d+\.\d+\.\d+)\.tar\.gz", row))
+    if not lts_versions:
+        raise SystemExit("Could not identify the current OpenSSL LTS release on the official downloads page.")
+    version = max(lts_versions, key=lambda value: tuple(map(int, value.split("."))))
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/tags/openssl-{version}",
+        headers=headers,
+    )
+else:
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers=headers,
+    )
 with urllib.request.urlopen(request, timeout=30) as response:
     release = json.load(response)
 tag = release.get("tag_name", "")
@@ -154,6 +181,31 @@ print(version)
 print(asset_name)
 print(url)
 print(digest.split(":", 1)[1])
+PY
+}
+
+supported_openssl_lts_versions() {
+    python3 - <<'PY'
+import html
+import re
+import urllib.request
+
+request = urllib.request.Request(
+    "https://openssl-library.org/source/",
+    headers={"User-Agent": "pq-openvpn-builder"},
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    page = response.read().decode("utf-8")
+
+versions = []
+for row in re.findall(r"<tr\b[^>]*>.*?</tr>", page, re.I | re.S):
+    text = html.unescape(re.sub(r"<[^>]+>", " ", row))
+    if re.search(r"\bLTS\b", text, re.I):
+        versions.extend(re.findall(r"openssl-(\d+\.\d+\.\d+)\.tar\.gz", row))
+if not versions:
+    raise SystemExit("Could not identify the current OpenSSL LTS release on the official downloads page.")
+for version in sorted(set(versions), key=lambda value: tuple(map(int, value.split("."))), reverse=True):
+    print(version)
 PY
 }
 
@@ -181,7 +233,43 @@ download_release() {
     printf '%s\n%s\n%s\n' "$tag" "$version" "$archive"
 }
 
-build_openssl() {
+save_openssl_selection() {
+    printf '%s\n%s\n' "$OPENSSL_MODE" "$OPENSSL_VERSION" >"$OPENSSL_MODE_FILE"
+    chmod 0644 "$OPENSSL_MODE_FILE"
+}
+
+load_openssl_selection() {
+    local stored_mode stored_version
+    stored_mode="$(sed -n '1p' "$OPENSSL_MODE_FILE" 2>/dev/null || true)"
+    stored_version="$(sed -n '2p' "$OPENSSL_MODE_FILE" 2>/dev/null || true)"
+    if [[ -z "$stored_mode" && -x "${OPENSSL_LINK}/bin/openssl" ]]; then
+        stored_mode="custom"
+        stored_version="$(cat "${BASE_DIR}/openssl.version" 2>/dev/null || true)"
+    fi
+
+    case "$stored_mode" in
+        system)
+            OPENSSL_MODE="system"
+            OPENSSL_BIN="/usr/bin/openssl"
+            OPENSSL_LIB_DIR="$(pkg-config --variable=libdir openssl 2>/dev/null || true)"
+            ;;
+        custom)
+            OPENSSL_MODE="custom"
+            OPENSSL_BIN="${OPENSSL_LINK}/bin/openssl"
+            OPENSSL_LIB_DIR="${OPENSSL_LINK}/lib"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    [[ -x "$OPENSSL_BIN" ]] || return 1
+    OPENSSL_VERSION="$stored_version"
+    [[ -n "$OPENSSL_VERSION" ]] || OPENSSL_VERSION="$("$OPENSSL_BIN" version | awk '{print $2}')"
+    [[ -n "$OPENSSL_VERSION" ]]
+}
+
+build_openssl_lts() {
     local tmpdir tag version archive source_dir install_dir jobs
     local -a release_info
     tmpdir="$(mktemp -d "${BASE_DIR}/openssl-build.XXXXXX")"
@@ -195,8 +283,15 @@ build_openssl() {
 
     if [[ -x "${OPENSSL_LINK}/bin/openssl" ]] &&
        "${OPENSSL_LINK}/bin/openssl" version | grep -Fq "OpenSSL ${version}"; then
+        "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups |
+            grep -Fxq "X25519MLKEM768" ||
+            die "The installed OpenSSL build does not expose X25519MLKEM768."
         rm -rf -- "$tmpdir"
         info "OpenSSL ${version} is already installed."
+        OPENSSL_MODE="custom"
+        OPENSSL_BIN="${OPENSSL_LINK}/bin/openssl"
+        OPENSSL_LIB_DIR="${OPENSSL_LINK}/lib"
+        OPENSSL_VERSION="$version"
         return
     fi
 
@@ -219,10 +314,80 @@ build_openssl() {
     rm -rf -- "$tmpdir"
 
     [[ -x "${OPENSSL_LINK}/bin/openssl" ]] || die "OpenSSL installation did not produce its command-line tool."
-    "${OPENSSL_LINK}/bin/openssl" version
-    "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups |
+    OPENSSL_MODE="custom"
+    OPENSSL_BIN="${OPENSSL_LINK}/bin/openssl"
+    OPENSSL_LIB_DIR="${OPENSSL_LINK}/lib"
+    OPENSSL_VERSION="$version"
+    "$OPENSSL_BIN" version
+    "$OPENSSL_BIN" list -tls1_3 -tls-groups |
         grep -Fxq "X25519MLKEM768" ||
         die "This OpenSSL build does not expose the X25519MLKEM768 TLS group; refusing a classical fallback."
+}
+
+select_openssl() {
+    local lts_versions lts_version lts_series system_version
+    lts_versions="$(supported_openssl_lts_versions)" ||
+        die "Could not identify supported OpenSSL LTS releases."
+    lts_series=""
+
+    if [[ -x /usr/bin/openssl ]]; then
+        system_version="$(/usr/bin/openssl version 2>/dev/null | awk '{print $2}')"
+        while IFS= read -r lts_version; do
+            [[ -n "$lts_version" ]] || continue
+            if [[ "$system_version" == "${lts_version%.*}."* ]]; then
+                lts_series="${lts_version%.*}"
+                break
+            fi
+        done <<<"$lts_versions"
+
+        if [[ -n "$lts_series" ]] &&
+           /usr/bin/openssl list -tls1_3 -tls-groups 2>/dev/null |
+               grep -Fxq "X25519MLKEM768"; then
+            OPENSSL_MODE="system"
+            OPENSSL_BIN="/usr/bin/openssl"
+            OPENSSL_LIB_DIR="$(pkg-config --variable=libdir openssl 2>/dev/null || true)"
+            OPENSSL_VERSION="$system_version"
+            info "Using ${PRETTY_NAME:-${ID:-Linux}} system OpenSSL ${system_version}: supported LTS series with X25519MLKEM768 support."
+            return
+        fi
+
+        if [[ -z "$system_version" ]]; then
+            warn "Could not read the installed distro OpenSSL version."
+        elif [[ -z "$lts_series" ]]; then
+            info "Distro OpenSSL ${system_version} is not in a currently supported LTS series; building the latest LTS."
+        else
+            info "Distro OpenSSL ${system_version} does not expose X25519MLKEM768; building the latest LTS."
+        fi
+    else
+        info "No distro OpenSSL binary was found; building the latest LTS."
+    fi
+
+    build_openssl_lts
+}
+
+openvpn_uses_selected_openssl() {
+    local openvpn_dependencies openssl_dependencies openvpn_ssl openssl_ssl
+    local openvpn_crypto openssl_crypto
+    if [[ "$OPENSSL_MODE" == "custom" ]]; then
+        openvpn_dependencies="$(LD_LIBRARY_PATH="${OPENSSL_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd /usr/local/sbin/openvpn 2>/dev/null)" ||
+            return 1
+        grep -F 'libssl.so' <<<"$openvpn_dependencies" | grep -Fq "${BASE_DIR}/openssl-" &&
+            grep -F 'libcrypto.so' <<<"$openvpn_dependencies" | grep -Fq "${BASE_DIR}/openssl-"
+        return
+    fi
+
+    openvpn_dependencies="$(env -u LD_LIBRARY_PATH ldd /usr/local/sbin/openvpn 2>/dev/null)" || return 1
+    openssl_dependencies="$(env -u LD_LIBRARY_PATH ldd "$OPENSSL_BIN" 2>/dev/null)" || return 1
+    openvpn_ssl="$(awk '$1 ~ /^libssl\.so/ {print $3; exit}' <<<"$openvpn_dependencies")"
+    openssl_ssl="$(awk '$1 ~ /^libssl\.so/ {print $3; exit}' <<<"$openssl_dependencies")"
+    openvpn_crypto="$(awk '$1 ~ /^libcrypto\.so/ {print $3; exit}' <<<"$openvpn_dependencies")"
+    openssl_crypto="$(awk '$1 ~ /^libcrypto\.so/ {print $3; exit}' <<<"$openssl_dependencies")"
+    [[ -n "$openvpn_ssl" && -n "$openssl_ssl" &&
+       -n "$openvpn_crypto" && -n "$openssl_crypto" &&
+       -f "$openvpn_ssl" && -f "$openssl_ssl" &&
+       -f "$openvpn_crypto" && -f "$openssl_crypto" &&
+       "$(readlink -f "$openvpn_ssl")" == "$(readlink -f "$openssl_ssl")" &&
+       "$(readlink -f "$openvpn_crypto")" == "$(readlink -f "$openssl_crypto")" ]]
 }
 
 build_openvpn() {
@@ -238,30 +403,33 @@ build_openvpn() {
 
     if [[ -x /usr/local/sbin/openvpn ]] &&
        /usr/local/sbin/openvpn --version 2>/dev/null | head -n 1 | grep -Fq "OpenVPN ${version}"; then
-        ldd /usr/local/sbin/openvpn 2>/dev/null |
-            grep -Fq "${BASE_DIR}/openssl-" ||
-            die "Installed OpenVPN is not linked to the custom OpenSSL build."
-        /usr/local/sbin/openvpn --show-groups 2>/dev/null |
-            grep -Fq "X25519MLKEM768" ||
-            die "Installed OpenVPN does not expose X25519MLKEM768."
-        printf '%s\n' "$version" >"${BASE_DIR}/openvpn.version"
-        rm -rf -- "$tmpdir"
-        info "OpenVPN ${version} is already installed."
-        return
+        if openvpn_uses_selected_openssl &&
+           /usr/local/sbin/openvpn --show-groups 2>/dev/null |
+               grep -Fq "X25519MLKEM768"; then
+            printf '%s\n' "$version" >"${BASE_DIR}/openvpn.version"
+            rm -rf -- "$tmpdir"
+            info "OpenVPN ${version} is already installed and linked to the selected OpenSSL."
+            return
+        fi
+        info "Rebuilding OpenVPN to link it to the selected OpenSSL."
     fi
 
-    info "Building OpenVPN ${version} (${tag}) against the verified OpenSSL build"
+    info "Building OpenVPN ${version} (${tag}) against the selected OpenSSL"
     tar -xzf "$archive" -C "$tmpdir"
     source_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d ! -name 'openvpn-build.*' -print -quit)"
     [[ -n "$source_dir" && -x "${source_dir}/configure" ]] || die "OpenVPN source archive layout was unexpected."
 
     jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')"
     (( jobs > 4 )) && jobs=4
-    export PKG_CONFIG_PATH="${OPENSSL_LINK}/lib/pkgconfig"
-    export CPPFLAGS="-I${OPENSSL_LINK}/include"
-    export LDFLAGS="-L${OPENSSL_LINK}/lib -Wl,-rpath,${OPENSSL_LINK}/lib"
-    export LD_LIBRARY_PATH="${OPENSSL_LINK}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     (
+        if [[ "$OPENSSL_MODE" == "custom" ]]; then
+            export PKG_CONFIG_PATH="${OPENSSL_LIB_DIR}/pkgconfig"
+            export CPPFLAGS="-I${OPENSSL_LINK}/include"
+            export LDFLAGS="-L${OPENSSL_LIB_DIR} -Wl,-rpath,${OPENSSL_LIB_DIR}"
+            export LD_LIBRARY_PATH="${OPENSSL_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        else
+            unset PKG_CONFIG_PATH CPPFLAGS LDFLAGS LD_LIBRARY_PATH
+        fi
         cd "$source_dir"
         configure_help="$(./configure --help)"
         local -a configure_args
@@ -283,9 +451,8 @@ build_openvpn() {
     /usr/local/sbin/openvpn --show-groups 2>/dev/null |
         grep -Fq "X25519MLKEM768" ||
         die "OpenVPN does not expose X25519MLKEM768; refusing to install a server with a classical fallback."
-    ldd /usr/local/sbin/openvpn 2>/dev/null |
-        grep -Fq "${BASE_DIR}/openssl-" ||
-        die "OpenVPN is not dynamically linked to the custom OpenSSL build; refusing to continue."
+    openvpn_uses_selected_openssl ||
+        die "OpenVPN is not dynamically linked to the selected OpenSSL build; refusing to continue."
     printf '%s\n' "$version" >"${BASE_DIR}/openvpn.version"
 }
 
@@ -850,6 +1017,10 @@ EOF
 }
 
 install_server_unit() {
+    local openssl_runtime_env=""
+    if [[ "$OPENSSL_MODE" == "custom" ]]; then
+        openssl_runtime_env="Environment=LD_LIBRARY_PATH=${OPENSSL_LIB_DIR}"
+    fi
     cat >"/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=OpenVPN Community Edition (hybrid PQ profile)
@@ -861,7 +1032,7 @@ Requires=openvpn-pq-firewall.service
 Type=simple
 RuntimeDirectory=openvpn-pq
 RuntimeDirectoryMode=0750
-Environment=LD_LIBRARY_PATH=${OPENSSL_LINK}/lib
+${openssl_runtime_env}
 ExecStartPre=/bin/chown nobody:${GROUP_NAME} /run/openvpn-pq
 ExecStart=/usr/local/sbin/openvpn --config ${SERVER_CONFIG}
 Restart=on-failure
@@ -1056,13 +1227,16 @@ update_openvpn() {
 }
 
 update_server() {
-    confirm "Update Debian/Ubuntu packages, OpenSSL, OpenVPN, then restart the VPN?" || return
+    confirm "Update Debian/Ubuntu packages, select a supported OpenSSL LTS, update OpenVPN, then restart the VPN?" || return
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get upgrade -y
+    apt-get install -y openssl libssl-dev pkg-config
     unset DEBIAN_FRONTEND
-    build_openssl
+    select_openssl
     build_openvpn
+    install_server_unit
+    save_openssl_selection
     systemctl daemon-reload
     systemctl restart "${SERVICE_NAME}.service"
 }
@@ -1119,13 +1293,14 @@ uninstall_server() {
     systemctl daemon-reload
     systemctl reset-failed "${SERVICE_NAME}.service" openvpn-pq-firewall.service
 
-    read -r -p "Also remove server certificates, passwords, and the custom OpenSSL/OpenVPN builds? Type REMOVE to confirm: " answer
+    read -r -p "Also remove server certificates, passwords, and the managed OpenVPN build? Type REMOVE to confirm: " answer
     if [[ "$answer" == "REMOVE" ]]; then
         local openssl_version
         openssl_version="$(cat "${BASE_DIR}/openssl.version" 2>/dev/null || true)"
         rm -rf -- "$PKI_DIR" /var/lib/openvpn-pq
-        rm -f -- "$OPENSSL_LINK" "${BASE_DIR}/openssl.version"
+        rm -f -- "$OPENSSL_MODE_FILE" "${BASE_DIR}/openssl.version"
         if [[ "$openssl_version" =~ ^[0-9][A-Za-z0-9._-]*$ ]]; then
+            rm -f -- "$OPENSSL_LINK"
             rm -rf -- "${BASE_DIR}/openssl-${openssl_version}"
         fi
         rm -f -- "${BASE_DIR}/openvpn.version"
@@ -1161,15 +1336,13 @@ server_menu() {
 }
 
 is_hybrid_pq_configured() {
-    local linked_libraries
-    [[ -x "${OPENSSL_LINK}/bin/openssl" &&
+    load_openssl_selection || return 1
+    [[ -x "$OPENSSL_BIN" &&
        -x /usr/local/sbin/openvpn &&
        -f "$SERVER_CONFIG" &&
        -f "$SETTINGS_FILE" &&
        -f "/etc/systemd/system/${SERVICE_NAME}.service" ]] || return 1
-    linked_libraries="$(ldd /usr/local/sbin/openvpn 2>/dev/null)" || return 1
-    grep -F 'libssl.so' <<<"$linked_libraries" | grep -Fq "${BASE_DIR}/openssl-" || return 1
-    grep -F 'libcrypto.so' <<<"$linked_libraries" | grep -Fq "${BASE_DIR}/openssl-" || return 1
+    openvpn_uses_selected_openssl || return 1
     [[ "$(grep -c '^tls-groups ' "$SERVER_CONFIG")" -eq 1 ]] || return 1
     grep -Fxq 'tls-version-min 1.3' "$SERVER_CONFIG" &&
         grep -Fxq 'tls-groups X25519MLKEM768' "$SERVER_CONFIG" &&
@@ -1182,7 +1355,7 @@ is_hybrid_pq_configured() {
         [[ -x "$AUTH_HELPER" && -r "$AUTH_DB" ]] &&
         /usr/local/sbin/openvpn --show-groups 2>/dev/null |
             grep -Fq 'X25519MLKEM768' &&
-        "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups 2>/dev/null |
+        "$OPENSSL_BIN" list -tls1_3 -tls-groups 2>/dev/null |
             grep -Fxq 'X25519MLKEM768'
 }
 
@@ -1199,9 +1372,10 @@ install_new_server() {
     validate_dns_addresses
     validate_server_routes
     install -d -o root -g root -m 0755 "$BASE_DIR"
-    build_openssl
+    select_openssl
     build_openvpn
-    "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups |
+    save_openssl_selection
+    "$OPENSSL_BIN" list -tls1_3 -tls-groups |
         grep -Fxq 'X25519MLKEM768' ||
         die "Required hybrid TLS group is not available."
 

@@ -1,6 +1,6 @@
 # Hybrid PQ OpenVPN Installer
 
-An interactive Bash installer and management tool for a dual-stack OpenVPN Community Edition server on Debian and Ubuntu. It builds OpenSSL and OpenVPN from their latest eligible upstream releases, requires the hybrid `X25519MLKEM768` TLS group, and creates client profiles with certificate and username/password authentication.
+An interactive Bash installer and management tool for a dual-stack OpenVPN Community Edition server on Debian and Ubuntu. It prefers the distro-provided OpenSSL when it belongs to an upstream-supported LTS series and supports `X25519MLKEM768`; otherwise it builds the latest OpenSSL LTS release. It builds OpenVPN against that selected OpenSSL and creates client profiles with certificate and username/password authentication.
 
 > **Security scope:** This is hybrid post-quantum **key exchange**, not fully post-quantum authentication. The TLS group combines X25519 with ML-KEM-768 and the configuration disallows other TLS groups, but the CA and client/server certificates use RSA-3072 with SHA-384. Certificate signatures remain classical.
 
@@ -20,7 +20,8 @@ An interactive Bash installer and management tool for a dual-stack OpenVPN Commu
 
 ## Highlights
 
-- Builds current OpenSSL and OpenVPN Community Edition source releases.
+- Uses distro-provided OpenSSL when it is in an upstream-supported LTS series and exposes `X25519MLKEM768`; otherwise builds the latest upstream OpenSSL LTS release.
+- Builds OpenVPN Community Edition from source against the selected OpenSSL.
 - Verifies the downloaded release asset against its published SHA-256 digest.
 - Fails closed if OpenVPN/OpenSSL do not expose `X25519MLKEM768`; no classical TLS-group fallback is configured.
 - Requires both a client certificate and a matching username/password.
@@ -44,7 +45,7 @@ An interactive Bash installer and management tool for a dual-stack OpenVPN Commu
 | Password verifier | Per-user random salt and PBKDF2-HMAC-SHA-512 with 600,000 iterations |
 | Control-channel protection | Per-client `tls-crypt-v2` key |
 
-The script checks the installed OpenVPN binary's hybrid-group support and verifies that it links to the custom OpenSSL build. Its re-run detection also checks the configured TLS group and protocol settings.
+The installer detects the Debian/Ubuntu distribution and evaluates its installed OpenSSL against the supported LTS series listed by the OpenSSL project. It uses that system OpenSSL only when it also exposes `X25519MLKEM768`; otherwise it downloads and builds the latest release from the newest LTS series. OpenVPN is built against the selected library, and the installer verifies both the hybrid group and the dynamic library linkage. Re-run detection also checks the configured TLS group and protocol settings.
 
 ## Requirements
 
@@ -76,8 +77,8 @@ The installer:
 1. Collects the public endpoint, UDP port, DNS provider, IPv4/IPv6 WAN interfaces, and initial `default` client password. It checks that the endpoint resolves to an address detected on the server; if validation fails, it clearly asks whether to proceed anyway.
 2. Displays a configuration summary and asks for final confirmation before changing the system.
 3. Installs build and runtime prerequisites using `apt`.
-4. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
-5. Verifies that the hybrid TLS group is available and refuses to proceed if it is not.
+4. Checks the distro OpenSSL version and hybrid-group support. It reuses the system package only if it is from an upstream-supported OpenSSL LTS series and supports `X25519MLKEM768`; otherwise it downloads and builds the latest LTS release. The upstream release digest is verified.
+5. Builds OpenVPN from source against the selected OpenSSL, then verifies hybrid-group support and library linkage before proceeding.
 6. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
 7. Writes the default client's profile under `~/openvpn-client-profiles`.
 
@@ -151,7 +152,7 @@ Client names must be 1–32 letters, digits, dots, underscores, or hyphens, and 
 - Follow live service logs.
 - Uninstall the managed server.
 
-Uninstall retains exported client profiles by default. A separate confirmation (`REMOVE`) removes the server PKI, password database, and custom OpenSSL/OpenVPN builds. The script does not uninstall the prerequisite Debian/Ubuntu packages.
+Uninstall retains exported client profiles by default. A separate confirmation (`REMOVE`) removes the server PKI, password database, and managed OpenVPN build; it removes a custom OpenSSL build only when one was compiled by the installer. It does not uninstall distro OpenSSL or other prerequisite Debian/Ubuntu packages.
 
 ## Files and services
 
@@ -164,7 +165,8 @@ Uninstall retains exported client profiles by default. A separate confirmation (
 | Client password hashes | `/var/lib/openvpn-pq/users.json` |
 | Authentication helper | `/usr/local/libexec/openvpn-pq-auth` |
 | Firewall helper | `/usr/local/sbin/openvpn-pq-firewall` |
-| Custom OpenSSL and build versions | `/opt/pq-openvpn/` |
+| Selected OpenSSL mode and version | `/opt/pq-openvpn/openssl.mode` |
+| Managed build metadata and optional custom OpenSSL | `/opt/pq-openvpn/` |
 | OpenVPN service | `openvpn-pq-server.service` |
 | Firewall service | `openvpn-pq-firewall.service` |
 
