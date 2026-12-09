@@ -49,6 +49,7 @@ The script checks the installed OpenVPN binary's hybrid-group support and verifi
 ## Requirements
 
 - A supported Debian or Ubuntu system with `apt-get`.
+- Git installed to clone the repository (`sudo apt install git` if needed).
 - Root access, or a user able to run the script with `sudo`.
 - Internet access to install packages and download upstream source releases.
 - IPv4 **and IPv6** default routes on the server. The installer refuses a new installation without both.
@@ -60,7 +61,7 @@ The installer detects the default IPv4 and IPv6 egress interfaces and asks you t
 
 ## Install
 
-Clone the repository, enter its directory, make the script executable, and run it:
+Clone the repository, enter its directory, make the script executable, and run it. Install Git first if it is not already available:
 
 ```bash
 git clone https://github.com/rold64/post-quantum-openvpn.git
@@ -71,12 +72,13 @@ sudo ./pq-openvpn.sh
 
 The installer:
 
-1. Installs build and runtime prerequisites using `apt`.
-2. Prompts for the public endpoint, UDP port, DNS provider, and IPv4/IPv6 WAN interfaces.
-3. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
-4. Verifies that the hybrid TLS group is available and refuses to proceed if it is not.
-5. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
-6. Prompts for the initial `default` client's password and writes its profile under `~/vpn-profiles`.
+1. Collects the public endpoint, UDP port, DNS provider, IPv4/IPv6 WAN interfaces, and initial `default` client password.
+2. Displays a configuration summary and asks for final confirmation before changing the system.
+3. Installs build and runtime prerequisites using `apt`.
+4. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
+5. Verifies that the hybrid TLS group is available and refuses to proceed if it is not.
+6. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
+7. Writes the default client's profile under `~/vpn-profiles`.
 
 The script is interactive; it does not offer a non-interactive configuration mode.
 

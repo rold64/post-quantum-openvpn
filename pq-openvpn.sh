@@ -495,12 +495,34 @@ select_dns_provider() {
     esac
 }
 
+validate_dns_addresses() {
+    python3 - "$DNS_IPV4" "$DNS_IPV6" <<'PY' || die "Enter valid IPv4 and IPv6 DNS resolvers."
+import ipaddress, sys
+ipaddress.IPv4Address(sys.argv[1])
+ipaddress.IPv6Address(sys.argv[2])
+PY
+}
+
+validate_server_routes() {
+    command -v ip >/dev/null 2>&1 || die "iproute2 is required to validate the server's default routes."
+    ip -4 route show default dev "$WAN_IF4" | grep -q '^default' ||
+        die "No IPv4 default route was found on $WAN_IF4."
+    ip -6 route show default dev "$WAN_IF6" | grep -q '^default' ||
+        die "No IPv6 default route was found on $WAN_IF6."
+}
+
 prompt_server_settings() {
     local detected_if4 detected_if6
-    detected_if4="$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
-    detected_if6="$(ip -6 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
-    [[ -n "$detected_if4" ]] || die "No IPv4 default route was found."
-    [[ -n "$detected_if6" ]] || die "Full dual-stack VPN service requires an IPv6 default route on the server."
+    detected_if4=""
+    detected_if6=""
+    if command -v ip >/dev/null 2>&1; then
+        detected_if4="$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+        detected_if6="$(ip -6 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+        [[ -n "$detected_if4" ]] || die "No IPv4 default route was found."
+        [[ -n "$detected_if6" ]] || die "Full dual-stack VPN service requires an IPv6 default route on the server."
+    else
+        warn "iproute2 is not installed yet; enter both WAN interfaces manually. Routes will be validated after prerequisites are installed."
+    fi
     read -r -p "Public IPv4 address or DNS name (use A/AAAA records for dual-stack clients): " REMOTE_HOST
     [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
         die "Enter a hostname or IPv4 address containing only letters, digits, dots, and hyphens."
@@ -509,21 +531,20 @@ prompt_server_settings() {
     [[ "$VPN_PORT" =~ ^[0-9]{1,5}$ ]] && (( VPN_PORT >= 1 && VPN_PORT <= 65535 )) ||
         die "Port must be from 1 to 65535."
     select_dns_provider
-    python3 - "$DNS_IPV4" "$DNS_IPV6" <<'PY' || die "Enter valid IPv4 and IPv6 DNS resolvers."
-import ipaddress, sys
-ipaddress.IPv4Address(sys.argv[1])
-ipaddress.IPv6Address(sys.argv[2])
-PY
+    if command -v python3 >/dev/null 2>&1; then
+        validate_dns_addresses
+    else
+        warn "Python 3 is not installed yet; DNS addresses will be validated after prerequisites are installed."
+    fi
     read -r -p "IPv4 internet-facing interface [${detected_if4}]: " WAN_IF4
     WAN_IF4="${WAN_IF4:-$detected_if4}"
     read -r -p "IPv6 internet-facing interface [${detected_if6}]: " WAN_IF6
     WAN_IF6="${WAN_IF6:-$detected_if6}"
     [[ "$WAN_IF4" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Invalid IPv4 interface name."
     [[ "$WAN_IF6" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Invalid IPv6 interface name."
-    ip -4 route show default dev "$WAN_IF4" | grep -q '^default' ||
-        die "No IPv4 default route was found on $WAN_IF4."
-    ip -6 route show default dev "$WAN_IF6" | grep -q '^default' ||
-        die "No IPv6 default route was found on $WAN_IF6."
+    if command -v ip >/dev/null 2>&1; then
+        validate_server_routes
+    fi
 }
 
 save_manager_settings() {
@@ -818,7 +839,7 @@ register_client() {
     [[ ! -e "${PKI_DIR}/issued/${name}.crt" && ! -e "${PKI_DIR}/private/${name}.key" ]] ||
         die "A certificate for '$name' already exists."
 
-    password_prompt
+    [[ -n "${PASSWORD_VALUE:-}" ]] || password_prompt
     configure_easyrsa
     export EASYRSA_REQ_CN="$name"
     "$EASYRSA_BIN" --batch gen-req "$name" nopass
@@ -1053,9 +1074,9 @@ install_new_server() {
     [[ ! -e /usr/local/sbin/openvpn || -f "${BASE_DIR}/openvpn.version" ]] ||
         die "An unmanaged /usr/local/sbin/openvpn already exists. Remove or migrate it explicitly before installing."
 
-    profile_location
     install_prerequisites
-    prompt_server_settings
+    validate_dns_addresses
+    validate_server_routes
     install -d -o root -g root -m 0755 "$BASE_DIR"
     build_openssl
     build_openvpn
@@ -1074,6 +1095,8 @@ install_new_server() {
     install -d -o "$(id -u "$PROFILE_OWNER")" -g "$(id -gn "$PROFILE_OWNER")" -m 0700 "$PROFILE_DIR"
     info "Create the initial 'default' client"
     if "$AUTH_HELPER" list | grep -Fxq default; then
+        printf 'default\n%s\n' "$PASSWORD_VALUE" | "$AUTH_HELPER" set
+        unset PASSWORD_VALUE
         write_client_profile default
     else
         register_client default
@@ -1117,7 +1140,6 @@ main() {
     check_os
     exec 9>/run/lock/pq-openvpn-manager.lock
     flock -n 9 || die "Another OpenVPN PQ manager operation is running."
-    mkdir -p "$BASE_DIR"
 
     if is_hybrid_pq_configured; then
         load_manager_settings
@@ -1135,7 +1157,24 @@ main() {
     printf '  %bTransport%b     TLS 1.3; certificate + username/password auth\n' "$UI_BOLD" "$UI_RESET"
     printf '  %bRouting%b       Full-tunnel IPv4 and IPv6, dual-stack DNS\n' "$UI_BOLD" "$UI_RESET"
     printf '  %bPrerequisite%b  Server needs IPv4 and IPv6 default routes\n\n' "$UI_BOLD" "$UI_RESET"
-    confirm "Install the managed OpenVPN server?" || exit 0
+    profile_location
+    prompt_server_settings
+    info "Collecting the initial 'default' client password"
+    password_prompt
+    ui_header "INSTALL REVIEW" "Confirm these settings before system changes begin"
+    printf '  Distribution       %s\n' "${PRETTY_NAME:-${ID:-Linux}}"
+    printf '  VPN endpoint       %s\n' "$REMOTE_HOST"
+    printf '  OpenVPN transport  UDP/%s\n' "$VPN_PORT"
+    printf '  DNS resolvers      %s  |  %s\n' "$DNS_IPV4" "$DNS_IPV6"
+    printf '  IPv4 WAN           %s\n' "$WAN_IF4"
+    printf '  IPv6 WAN           %s\n' "$WAN_IF6"
+    printf '  Initial client     default (password collected; not displayed)\n'
+    printf '  Client profile     %s/default.ovpn\n\n' "$PROFILE_DIR"
+    if ! confirm "Proceed with package installation, source builds, and server setup?"; then
+        unset PASSWORD_VALUE
+        info "Installation cancelled; no packages or server configuration were changed."
+        exit 0
+    fi
     install_new_server
     main_menu
 }
