@@ -1,0 +1,192 @@
+# Hybrid PQ OpenVPN Manager
+
+An interactive Bash installer and management tool for a dual-stack OpenVPN Community Edition server on Debian and Ubuntu. It builds OpenSSL and OpenVPN from their latest eligible upstream releases, requires the hybrid `X25519MLKEM768` TLS group, and creates client profiles with certificate and username/password authentication.
+
+> **Security scope:** This is hybrid post-quantum **key exchange**, not fully post-quantum authentication. The TLS group combines X25519 with ML-KEM-768 and the configuration disallows other TLS groups, but the CA and client/server certificates use RSA-3072 with SHA-384. Certificate signatures remain classical.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Security configuration](#security-configuration)
+- [Requirements](#requirements)
+- [Install](#install)
+- [DNS providers](#dns-providers)
+- [Client profiles and full-tunnel routing](#client-profiles-and-full-tunnel-routing)
+- [Management menus](#management-menus)
+- [Files and services](#files-and-services)
+- [Operational and security notes](#operational-and-security-notes)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
+## Highlights
+
+- Builds current OpenSSL and OpenVPN Community Edition source releases.
+- Verifies the downloaded release asset against its published SHA-256 digest.
+- Fails closed if OpenVPN/OpenSSL do not expose `X25519MLKEM768`; no classical TLS-group fallback is configured.
+- Requires both a client certificate and a matching username/password.
+- Creates a `default` client during initial setup.
+- Provides client add, revoke, password reset, listing, and profile re-export actions.
+- Creates dual-stack profiles with IPv4 and IPv6 full-tunnel routes and a selectable IPv4/IPv6 DNS resolver pair.
+- Configures IPv4 and IPv6 forwarding/NAT, including separate WAN interfaces for each address family.
+- Provides server update, restart, status, live-log, and uninstall actions.
+- Uses colored terminal styling when available; set `NO_COLOR` to disable it.
+
+## Security configuration
+
+| Area | Configuration |
+|---|---|
+| TLS minimum | TLS 1.3 |
+| Allowed TLS group | `X25519MLKEM768` only |
+| TLS 1.3 cipher suite | `TLS_AES_256_GCM_SHA384` |
+| VPN data cipher | `AES-256-GCM` |
+| Client key authentication | Required RSA-3072 certificates; CRL revocation |
+| User authentication | Required username/password; username must match the certificate common name |
+| Password verifier | Per-user random salt and PBKDF2-HMAC-SHA-512 with 600,000 iterations |
+| Control-channel protection | Per-client `tls-crypt-v2` key |
+
+The script checks the installed OpenVPN binary's hybrid-group support and verifies that it links to the custom OpenSSL build. Its re-run detection also checks the configured TLS group and protocol settings.
+
+## Requirements
+
+- A supported Debian or Ubuntu system with `apt-get`.
+- Root access, or a user able to run the script with `sudo`.
+- Internet access to install packages and download upstream source releases.
+- IPv4 **and IPv6** default routes on the server. The installer refuses a new installation without both.
+- `ip6tables` with IPv6 NAT/MASQUERADE support.
+- An internet-reachable public IPv4 address or DNS name for clients. For clients that should connect over either address family, use a DNS name with reachable A and AAAA records.
+- Permission to allow the chosen OpenVPN UDP port (default `1194`) through the host and cloud/network firewalls.
+
+The installer detects the default IPv4 and IPv6 egress interfaces and asks you to confirm them; it supports different interfaces for each family. A default route is necessary but does not prove that the provider or upstream network permits end-to-end IPv6 traffic.
+
+## Install
+
+Make the script executable if needed, then run it as root:
+
+```bash
+chmod +x pq-openvpn.sh
+sudo ./pq-openvpn.sh
+```
+
+The installer:
+
+1. Installs build and runtime prerequisites using `apt`.
+2. Prompts for the public endpoint, UDP port, DNS provider, and IPv4/IPv6 WAN interfaces.
+3. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
+4. Verifies that the hybrid TLS group is available and refuses to proceed if it is not.
+5. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
+6. Prompts for the initial `default` client's password and writes its profile under `~/vpn-profiles`.
+
+The script is interactive; it does not offer a non-interactive configuration mode.
+
+## DNS providers
+
+During setup, select one resolver pair. The selected IPv4 and IPv6 addresses are saved and embedded in generated profiles. The menu includes:
+
+| Option | Resolver | IPv4 | IPv6 |
+|---:|---|---|---|
+| 1 | Cloudflare | `1.1.1.1` | `2606:4700:4700::1111` |
+| 2 | Google Public DNS | `8.8.8.8` | `2001:4860:4860::8888` |
+| 3 | Quad9 Secure (malware blocking) | `9.9.9.9` | `2620:fe::fe` |
+| 4 | AdGuard DNS (ads and trackers) | `94.140.14.14` | `2a10:50c0::ad1:ff` |
+| 5 | AdGuard Family | `94.140.14.15` | `2a10:50c0::bad1:ff` |
+| 6 | CleanBrowsing Security | `185.228.168.9` | `2a0d:2a00:1::2` |
+| 7 | CleanBrowsing Adult | `185.228.168.10` | `2a0d:2a00:1::1` |
+| 8 | CleanBrowsing Family | `185.228.168.168` | `2a0d:2a00:1::` |
+| 9 | OpenDNS | `208.67.222.222` | `2620:119:35::35` |
+| 10 | OpenDNS FamilyShield | `208.67.222.123` | `2620:119:35::123` |
+| 11 | Custom | Enter an IPv4 resolver address | Enter an IPv6 resolver address |
+
+The default selection is Cloudflare. Filtering behavior is controlled by the selected provider. The profile uses standard DNS resolver addresses; it does not configure DNS-over-HTTPS or DNS-over-TLS.
+
+Provider references:
+
+- [Cloudflare 1.1.1.1](https://developers.cloudflare.com/1.1.1.1/ip-addresses/)
+- [Google Public DNS](https://developers.google.com/speed/public-dns/docs/using)
+- [Quad9 service addresses](https://quad9.net/service/service-addresses-and-features/)
+- [AdGuard DNS providers and addresses](https://adguard-dns.io/kb/general/dns-providers/)
+- [CleanBrowsing filters](https://cleanbrowsing.org/filters/)
+- [OpenDNS setup guide](https://www.opendns.com/setupguide/)
+
+## Client profiles and full-tunnel routing
+
+Each generated `.ovpn` profile:
+
+- Routes IPv4 and IPv6 traffic through the VPN using `redirect-gateway def1 ipv6`.
+- Includes the selected IPv4 and IPv6 DNS resolver addresses.
+- Embeds the CA certificate, client certificate, private key, and client-specific `tls-crypt-v2` key.
+- Supplies the username; the OpenVPN client prompts for the password when connecting.
+- Requires a client application/build that supports TLS 1.3, `X25519MLKEM768`, and `tls-crypt-v2`.
+
+The VPN uses `10.8.0.0/24` for IPv4 and `fd42:42:42:42::/64` for its private IPv6 tunnel subnet. The server configures forwarding and NAT for both families. IPv6 router advertisements are allowed on the selected IPv6 WAN interface so enabling forwarding does not inadvertently prevent an RA-provided default route from working.
+
+A client on an IPv4-only **network** can still connect over IPv4; if its operating system supports IPv6, IPv6 traffic is routed through the VPN as well. If IPv6 is disabled or unsupported on the client device, it cannot send IPv6 traffic through any tunnel; IPv4 routing remains configured.
+
+DNS behavior depends on the client application and operating system honoring OpenVPN's DNS options. The full-tunnel routes send traffic to the configured resolvers through the VPN, but this script does not install an OS-independent client DNS kill switch. Windows clients receive the optional `block-outside-dns` setting; other platforms may require their OpenVPN app, NetworkManager, or system resolver integration to apply DNS settings.
+
+## Management menus
+
+Run the same script again. If it detects the managed hybrid-PQ installation, it opens the management menus instead of reinstalling.
+
+### Client management
+
+- **Create a client:** asks for a client name/username and a password of at least 14 characters, then creates the certificate and profile.
+- **Revoke and remove a client:** revokes the certificate, regenerates the CRL, removes the password entry, and deletes the exported profile and client private keys. The revoked certificate remains in the PKI.
+- **Reset a client password:** replaces the password verifier.
+- **List clients:** displays registered usernames.
+- **Re-export a client profile:** regenerates the profile with the current saved server and DNS settings.
+
+Client names must be 1–32 letters, digits, dots, underscores, or hyphens, and must start with a letter or digit.
+
+### Server control
+
+- Update OpenVPN Community Edition.
+- Update Debian/Ubuntu packages, OpenSSL, and OpenVPN.
+- Restart the VPN service.
+- View service status and the current connection status file.
+- Follow live service logs.
+- Uninstall the managed server.
+
+Uninstall retains exported client profiles by default. A separate confirmation (`REMOVE`) removes the server PKI, password database, and custom OpenSSL/OpenVPN builds. The script does not uninstall the prerequisite Debian/Ubuntu packages.
+
+## Files and services
+
+| Purpose | Location |
+|---|---|
+| Installer and manager | `pq-openvpn.sh` |
+| Client profiles | `~/vpn-profiles/*.ovpn` (home of the user invoking `sudo`) |
+| OpenVPN server config and PKI | `/etc/openvpn/server/` |
+| Saved endpoint, DNS, and interface settings | `/etc/openvpn/server/manager.env` |
+| Client password hashes | `/var/lib/openvpn-pq/users.json` |
+| Authentication helper | `/usr/local/libexec/openvpn-pq-auth` |
+| Firewall helper | `/usr/local/sbin/openvpn-pq-firewall` |
+| Custom OpenSSL and build versions | `/opt/pq-openvpn/` |
+| OpenVPN service | `openvpn-pq-server.service` |
+| Firewall service | `openvpn-pq-firewall.service` |
+
+Profiles are created with restrictive permissions because they contain private keys and client-specific VPN credentials. Treat them as secrets and distribute them over a secure channel.
+
+## Operational and security notes
+
+- Allow incoming UDP on the selected port for both IPv4 and IPv6 in the cloud firewall/security group and any external firewall. The installer adds forwarding/NAT rules but does **not** open the public UDP port in UFW or a cloud firewall.
+- IPv6 full-tunnel egress requires working upstream IPv6 connectivity from the server. If the route exists but IPv6 is filtered or unavailable upstream, clients may connect while IPv6 internet access fails.
+- DNS queries use regular DNS to the chosen public resolver. The resolver can observe queries; the tunnel protects traffic between client and VPN server, not DNS traffic beyond the VPN server.
+- Full-tunnel routing is configured in the profile, but there is no universal cross-platform kill switch if the VPN disconnects. Use an OS-appropriate firewall kill switch if that behavior is required.
+- RSA certificate signatures are classical cryptography. Protect and back up the CA key, server private key, authentication database, and client profiles carefully.
+- If you manually change the saved DNS or server endpoint settings, re-export profiles so they pick up those values. Existing copies already distributed to clients are not changed automatically.
+- A hostname used as the VPN endpoint is resolved before the tunnel is established. Use a public IP if you want to avoid that initial DNS lookup.
+- Local syntax and helper checks do not replace a staged installation and end-to-end client test on the target Debian/Ubuntu host.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Installer refuses to start dual-stack setup | Confirm the server has IPv4 and IPv6 default routes and that the selected WAN interfaces match them. |
+| Installer reports missing IPv6 NAT support | Confirm the kernel/firewall backend supports `ip6tables` NAT/MASQUERADE. |
+| Clients connect but have no IPv6 internet | Verify the server's upstream IPv6 connectivity, IPv6 firewall/security-group rules, and the selected IPv6 WAN interface. |
+| Client cannot negotiate the TLS group | Use a compatible OpenVPN client with OpenSSL support for TLS 1.3 and `X25519MLKEM768`. |
+| DNS settings appear unchanged on a client | Confirm that the client application applies OpenVPN DNS options; some platforms need a NetworkManager or OS resolver integration. |
+| Server service fails | Inspect `systemctl status openvpn-pq-server` and `journalctl -u openvpn-pq-server`. |
+
+## License
+
+This project is distributed under the MIT License. See [LICENSE](LICENSE).

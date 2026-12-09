@@ -1,0 +1,1143 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+readonly OPENVPN_REPO="OpenVPN/openvpn"
+readonly OPENSSL_REPO="openssl/openssl"
+readonly BASE_DIR="/opt/pq-openvpn"
+readonly OPENSSL_LINK="${BASE_DIR}/openssl"
+readonly CONFIG_DIR="/etc/openvpn/server"
+readonly SERVER_CONFIG="${CONFIG_DIR}/server.conf"
+readonly SETTINGS_FILE="${CONFIG_DIR}/manager.env"
+readonly PKI_DIR="${CONFIG_DIR}/pki"
+readonly AUTH_DB="/var/lib/openvpn-pq/users.json"
+readonly SYSCTL_STATE="/var/lib/openvpn-pq/sysctl.previous"
+readonly AUTH_HELPER="/usr/local/libexec/openvpn-pq-auth"
+readonly FIREWALL_HELPER="/usr/local/sbin/openvpn-pq-firewall"
+readonly SERVICE_NAME="openvpn-pq-server"
+readonly PROFILE_SUBDIR="vpn-profiles"
+readonly TUN_IPV4="10.8.0.0/24"
+readonly TUN_IPV6="fd42:42:42:42::/64"
+readonly GROUP_NAME="nogroup"
+
+PROFILE_DIR=""
+PROFILE_OWNER=""
+EASYRSA_BIN=""
+REMOTE_HOST=""
+VPN_PORT="1194"
+DNS_IPV4="1.1.1.1"
+DNS_IPV6="2606:4700:4700::1111"
+WAN_IF4=""
+WAN_IF6=""
+
+if [[ -t 1 && -t 2 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+    UI_RESET=$'\033[0m'
+    UI_BOLD=$'\033[1m'
+    UI_CYAN=$'\033[38;5;45m'
+    UI_YELLOW=$'\033[38;5;220m'
+    UI_RED=$'\033[38;5;203m'
+    UI_DIM=$'\033[2m'
+else
+    UI_RESET=""
+    UI_BOLD=""
+    UI_CYAN=""
+    UI_YELLOW=""
+    UI_RED=""
+    UI_DIM=""
+fi
+
+die() {
+    printf '%b[error]%b %s\n' "$UI_RED" "$UI_RESET" "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '\n%b[>]%b %s\n' "$UI_CYAN" "$UI_RESET" "$*"
+}
+
+warn() {
+    printf '%b[! ]%b %s\n' "$UI_YELLOW" "$UI_RESET" "$*" >&2
+}
+
+ui_header() {
+    local title="$1" subtitle="${2:-}"
+    printf '\n%b◆ %s%b\n' "${UI_BOLD}${UI_CYAN}" "$title" "$UI_RESET"
+    [[ -z "$subtitle" ]] || printf '  %b%s%b\n' "$UI_DIM" "$subtitle" "$UI_RESET"
+    printf '  %b────────────────────────────────────────────────────────%b\n' "$UI_DIM" "$UI_RESET"
+}
+
+ui_option() {
+    printf '  %b[%s]%b  %s\n' "${UI_BOLD}${UI_CYAN}" "$1" "$UI_RESET" "$2"
+}
+
+confirm() {
+    local answer
+    read -r -p "$1 [y/N]: " answer
+    [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
+}
+
+require_root() {
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null 2>&1 || die "Run this script as root (sudo is not installed)."
+        exec sudo -E bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
+    fi
+}
+
+check_os() {
+    [[ -r /etc/os-release ]] || die "This installer supports Debian and Ubuntu."
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [[ "${ID:-}" == "debian" || "${ID:-}" == "ubuntu" ]] ||
+        die "Unsupported distribution: ${PRETTY_NAME:-unknown}. Use Debian or Ubuntu."
+    command -v apt-get >/dev/null 2>&1 || die "apt-get is required."
+}
+
+profile_location() {
+    local entry owner_home
+    PROFILE_OWNER="${SUDO_USER:-root}"
+    entry="$(getent passwd "$PROFILE_OWNER")" || die "Could not resolve home for $PROFILE_OWNER."
+    owner_home="$(cut -d: -f6 <<<"$entry")"
+    [[ -n "$owner_home" && "$owner_home" == /* ]] || die "Invalid home directory for $PROFILE_OWNER."
+    PROFILE_DIR="${owner_home}/${PROFILE_SUBDIR}"
+}
+
+install_prerequisites() {
+    info "Installing build and runtime prerequisites"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y \
+        autoconf automake build-essential ca-certificates curl easy-rsa \
+        libcap-ng-dev liblz4-dev liblzo2-dev libnl-genl-3-dev libpam0g-dev \
+        libsystemd-dev libtool iproute2 iptables pkg-config python3 \
+        zlib1g-dev
+    unset DEBIAN_FRONTEND
+
+    command -v python3 >/dev/null 2>&1 || die "python3 was not installed."
+    command -v iptables >/dev/null 2>&1 || die "iptables was not installed."
+    command -v ip6tables >/dev/null 2>&1 || die "ip6tables is required for dual-stack VPN forwarding."
+    ip6tables -t nat -S >/dev/null 2>&1 ||
+        die "The installed ip6tables does not support IPv6 NAT (MASQUERADE)."
+    getent group "$GROUP_NAME" >/dev/null || die "Required system group '$GROUP_NAME' is missing."
+
+    EASYRSA_BIN="$(command -v easyrsa || true)"
+    if [[ -z "$EASYRSA_BIN" && -x /usr/share/easy-rsa/easyrsa ]]; then
+        EASYRSA_BIN="/usr/share/easy-rsa/easyrsa"
+    fi
+    [[ -x "$EASYRSA_BIN" ]] || die "Easy-RSA was not installed."
+}
+
+release_metadata() {
+    local repo="$1"
+    local prefix="$2"
+    python3 - "$repo" "$prefix" <<'PY'
+import json
+import sys
+import urllib.request
+
+repo, prefix = sys.argv[1:3]
+request = urllib.request.Request(
+    f"https://api.github.com/repos/{repo}/releases/latest",
+    headers={"Accept": "application/vnd.github+json", "User-Agent": "pq-openvpn-builder"},
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    release = json.load(response)
+tag = release.get("tag_name", "")
+version = tag.removeprefix("v").removeprefix("openssl-")
+asset_name = f"{prefix}{version}.tar.gz"
+asset = next((item for item in release.get("assets", []) if item.get("name") == asset_name), None)
+digest = asset.get("digest", "") if asset else ""
+url = asset.get("browser_download_url", "") if asset else ""
+if not tag or not asset or not url or not digest.startswith("sha256:"):
+    raise SystemExit(f"Latest release for {repo} does not expose a SHA-256-verified {asset_name} asset.")
+print(tag)
+print(version)
+print(asset_name)
+print(url)
+print(digest.split(":", 1)[1])
+PY
+}
+
+download_release() {
+    local repo="$1"
+    local prefix="$2"
+    local destination="$3"
+    local -a metadata
+    mapfile -t metadata < <(release_metadata "$repo" "$prefix") ||
+        die "Could not read verified release metadata for $repo."
+    (( ${#metadata[@]} == 5 )) || die "Malformed release metadata for $repo."
+
+    local tag="${metadata[0]}"
+    local version="${metadata[1]}"
+    local asset_name="${metadata[2]}"
+    local url="${metadata[3]}"
+    local digest="${metadata[4]}"
+
+    mkdir -p "$destination"
+    local archive="${destination}/${asset_name}"
+    curl --fail --location --silent --show-error --retry 3 "$url" -o "$archive"
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status ||
+        die "SHA-256 verification failed for $asset_name."
+
+    printf '%s\n%s\n%s\n' "$tag" "$version" "$archive"
+}
+
+build_openssl() {
+    local tmpdir tag version archive source_dir install_dir jobs
+    local -a release_info
+    tmpdir="$(mktemp -d "${BASE_DIR}/openssl-build.XXXXXX")"
+    mapfile -t release_info < <(download_release "$OPENSSL_REPO" "openssl-" "$tmpdir") ||
+        die "Could not download verified OpenSSL source."
+    (( ${#release_info[@]} == 3 )) || die "Malformed OpenSSL release data."
+    tag="${release_info[0]}"
+    version="${release_info[1]}"
+    archive="${release_info[2]}"
+    install_dir="${BASE_DIR}/openssl-${version}"
+
+    if [[ -x "${OPENSSL_LINK}/bin/openssl" ]] &&
+       "${OPENSSL_LINK}/bin/openssl" version | grep -Fq "OpenSSL ${version}"; then
+        rm -rf -- "$tmpdir"
+        info "OpenSSL ${version} is already installed."
+        return
+    fi
+
+    info "Building OpenSSL ${version} (${tag})"
+    mkdir -p "$install_dir"
+    tar -xzf "$archive" -C "$tmpdir"
+    source_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d ! -name 'openssl-build.*' -print -quit)"
+    [[ -n "$source_dir" && -x "${source_dir}/Configure" ]] || die "OpenSSL source archive layout was unexpected."
+
+    jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')"
+    (( jobs > 4 )) && jobs=4
+    (
+        cd "$source_dir"
+        ./Configure --prefix="$install_dir" --libdir=lib --openssldir="${install_dir}/ssl" shared zlib
+        make -j"$jobs"
+        make install_sw
+    )
+    ln -sfn "$install_dir" "$OPENSSL_LINK"
+    printf '%s\n' "$version" >"${BASE_DIR}/openssl.version"
+    rm -rf -- "$tmpdir"
+
+    [[ -x "${OPENSSL_LINK}/bin/openssl" ]] || die "OpenSSL installation did not produce its command-line tool."
+    "${OPENSSL_LINK}/bin/openssl" version
+    "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups |
+        grep -Fxq "X25519MLKEM768" ||
+        die "This OpenSSL build does not expose the X25519MLKEM768 TLS group; refusing a classical fallback."
+}
+
+build_openvpn() {
+    local tmpdir tag version archive source_dir jobs configure_help
+    local -a release_info
+    tmpdir="$(mktemp -d "${BASE_DIR}/openvpn-build.XXXXXX")"
+    mapfile -t release_info < <(download_release "$OPENVPN_REPO" "openvpn-" "$tmpdir") ||
+        die "Could not download verified OpenVPN source."
+    (( ${#release_info[@]} == 3 )) || die "Malformed OpenVPN release data."
+    tag="${release_info[0]}"
+    version="${release_info[1]}"
+    archive="${release_info[2]}"
+
+    if [[ -x /usr/local/sbin/openvpn ]] &&
+       /usr/local/sbin/openvpn --version 2>/dev/null | head -n 1 | grep -Fq "OpenVPN ${version}"; then
+        ldd /usr/local/sbin/openvpn 2>/dev/null |
+            grep -Fq "${BASE_DIR}/openssl-" ||
+            die "Installed OpenVPN is not linked to the custom OpenSSL build."
+        /usr/local/sbin/openvpn --show-groups 2>/dev/null |
+            grep -Fq "X25519MLKEM768" ||
+            die "Installed OpenVPN does not expose X25519MLKEM768."
+        printf '%s\n' "$version" >"${BASE_DIR}/openvpn.version"
+        rm -rf -- "$tmpdir"
+        info "OpenVPN ${version} is already installed."
+        return
+    fi
+
+    info "Building OpenVPN ${version} (${tag}) against the verified OpenSSL build"
+    tar -xzf "$archive" -C "$tmpdir"
+    source_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d ! -name 'openvpn-build.*' -print -quit)"
+    [[ -n "$source_dir" && -x "${source_dir}/configure" ]] || die "OpenVPN source archive layout was unexpected."
+
+    jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')"
+    (( jobs > 4 )) && jobs=4
+    export PKG_CONFIG_PATH="${OPENSSL_LINK}/lib/pkgconfig"
+    export CPPFLAGS="-I${OPENSSL_LINK}/include"
+    export LDFLAGS="-L${OPENSSL_LINK}/lib -Wl,-rpath,${OPENSSL_LINK}/lib"
+    export LD_LIBRARY_PATH="${OPENSSL_LINK}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    (
+        cd "$source_dir"
+        configure_help="$(./configure --help)"
+        local -a configure_args
+        configure_args=(
+            --prefix=/usr/local
+            --sbindir=/usr/local/sbin
+            --sysconfdir=/etc
+            --localstatedir=/var
+            --with-crypto-library=openssl
+        )
+        grep -q -- '--enable-systemd' <<<"$configure_help" && configure_args+=(--enable-systemd)
+        ./configure "${configure_args[@]}"
+        make -j"$jobs"
+        make install
+    )
+    rm -rf -- "$tmpdir"
+
+    /usr/local/sbin/openvpn --version | head -n 3
+    /usr/local/sbin/openvpn --show-groups 2>/dev/null |
+        grep -Fq "X25519MLKEM768" ||
+        die "OpenVPN does not expose X25519MLKEM768; refusing to install a server with a classical fallback."
+    ldd /usr/local/sbin/openvpn 2>/dev/null |
+        grep -Fq "${BASE_DIR}/openssl-" ||
+        die "OpenVPN is not dynamically linked to the custom OpenSSL build; refusing to continue."
+    printf '%s\n' "$version" >"${BASE_DIR}/openvpn.version"
+}
+
+create_auth_helper() {
+    info "Installing the password verifier"
+    install -d -o root -g "$GROUP_NAME" -m 0750 /var/lib/openvpn-pq
+    if [[ ! -e "$AUTH_DB" ]]; then
+        printf '{"users":{}}\n' >"$AUTH_DB"
+    fi
+    chown root:"$GROUP_NAME" "$AUTH_DB"
+    chmod 0640 "$AUTH_DB"
+
+    install -d -o root -g root -m 0755 /usr/local/libexec
+    cat >"$AUTH_HELPER" <<'PY'
+#!/usr/bin/python3
+import grp
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import secrets
+import sys
+import tempfile
+
+DB = pathlib.Path("/var/lib/openvpn-pq/users.json")
+GROUP = "nogroup"
+ITERATIONS = 600_000
+KEY_BYTES = 64
+
+def valid_name(value):
+    import re
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", value))
+
+def read_db():
+    data = json.loads(DB.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+        raise ValueError("invalid auth database")
+    return data
+
+def write_db(data):
+    fd, temp_name = tempfile.mkstemp(prefix=".users.", dir=str(DB.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(data, output, separators=(",", ":"), sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.chown(temp_name, 0, grp.getgrnam(GROUP).gr_gid)
+        os.chmod(temp_name, 0o640)
+        os.replace(temp_name, DB)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac(
+        "sha512", password.encode("utf-8"), salt, ITERATIONS, dklen=KEY_BYTES
+    )
+
+def set_password(mode, name, password):
+    if not valid_name(name) or not password or len(password) > 1024:
+        raise ValueError("invalid username or password")
+    data = read_db()
+    users = data["users"]
+    if mode == "add" and name in users:
+        raise ValueError("client already exists")
+    if mode == "set" and name not in users:
+        raise ValueError("client does not exist")
+    salt = secrets.token_bytes(16)
+    users[name] = {
+        "salt": salt.hex(),
+        "hash": hash_password(password, salt).hex(),
+        "scheme": "pbkdf2-sha512",
+        "cert_cn": name,
+    }
+    write_db(data)
+
+def authenticate(path):
+    raw = pathlib.Path(path).read_bytes().splitlines()
+    if len(raw) != 2:
+        return 1
+    try:
+        name, password = (part.decode("utf-8") for part in raw)
+        common_name = os.environ.get("common_name", "")
+        if not valid_name(name) or name != common_name:
+            return 1
+        record = read_db()["users"].get(name)
+        if (not record or record.get("cert_cn") != common_name or
+                record.get("scheme") != "pbkdf2-sha512"):
+            return 1
+        salt = bytes.fromhex(record["salt"])
+        expected = bytes.fromhex(record["hash"])
+        actual = hash_password(password, salt)
+        return 0 if hmac.compare_digest(actual, expected) else 1
+    except Exception:
+        print("OpenVPN password verification failed.", file=sys.stderr)
+        return 1
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "auth":
+        if len(sys.argv) != 3:
+            return 1
+        return authenticate(sys.argv[2])
+    if len(sys.argv) == 2 and sys.argv[1] not in ("list", "add", "set"):
+        return authenticate(sys.argv[1])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("add", "set"):
+        values = sys.stdin.buffer.read().splitlines()
+        if len(values) != 2:
+            print("Expected username and password on standard input.", file=sys.stderr)
+            return 1
+        try:
+            name, password = (item.decode("utf-8") for item in values)
+            set_password(sys.argv[1], name, password)
+            return 0
+        except Exception as error:
+            print(f"Could not update client password: {error}", file=sys.stderr)
+            return 1
+    if len(sys.argv) == 3 and sys.argv[1] == "remove":
+        try:
+            data = read_db()
+            data["users"].pop(sys.argv[2], None)
+            write_db(data)
+            return 0
+        except Exception as error:
+            print(f"Could not remove client: {error}", file=sys.stderr)
+            return 1
+    if len(sys.argv) == 2 and sys.argv[1] == "list":
+        try:
+            for name in sorted(read_db()["users"]):
+                print(name)
+            return 0
+        except Exception as error:
+            print(f"Could not list clients: {error}", file=sys.stderr)
+            return 1
+    print("Usage: openvpn-pq-auth auth FILE | add | set | remove USER | list", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+    chown root:"$GROUP_NAME" "$AUTH_HELPER"
+    chmod 0750 "$AUTH_HELPER"
+}
+
+configure_easyrsa() {
+    export EASYRSA_PKI="$PKI_DIR"
+    export EASYRSA_BATCH=1
+    export EASYRSA_ALGO=rsa
+    export EASYRSA_KEY_SIZE=3072
+    export EASYRSA_DIGEST=sha384
+    export EASYRSA_CA_EXPIRE=3650
+    export EASYRSA_CERT_EXPIRE=825
+}
+
+initialize_pki() {
+    if [[ -s "${PKI_DIR}/issued/server.crt" && -s "${PKI_DIR}/private/server.key" ]]; then
+        return
+    fi
+    info "Creating an RSA-3072 certificate authority and server certificate"
+    install -d -o root -g root -m 0700 "$PKI_DIR"
+    configure_easyrsa
+    export EASYRSA_REQ_CN="OpenVPN-PQ-CA"
+    "$EASYRSA_BIN" --batch init-pki
+    "$EASYRSA_BIN" --batch build-ca nopass
+    export EASYRSA_REQ_CN="server"
+    "$EASYRSA_BIN" --batch gen-req server nopass
+    "$EASYRSA_BIN" --batch sign-req server server
+    "$EASYRSA_BIN" --batch gen-crl
+    chmod 0600 "${PKI_DIR}/private/ca.key" "${PKI_DIR}/private/server.key"
+}
+
+select_dns_provider() {
+    local choice
+    ui_header "DNS PROVIDER" "Choose the resolver used by generated client profiles"
+    ui_option 1 "Cloudflare         1.1.1.1 / 2606:4700:4700::1111"
+    ui_option 2 "Google             8.8.8.8 / 2001:4860:4860::8888"
+    ui_option 3 "Quad9 Secure       9.9.9.9 / 2620:fe::fe  (malware blocking)"
+    ui_option 4 "AdGuard            94.140.14.14 / 2a10:50c0::ad1:ff"
+    ui_option 5 "AdGuard Family     94.140.14.15 / 2a10:50c0::bad1:ff"
+    ui_option 6 "CleanBrowsing Security  185.228.168.9 / 2a0d:2a00:1::2"
+    ui_option 7 "CleanBrowsing Adult     185.228.168.10 / 2a0d:2a00:1::1"
+    ui_option 8 "CleanBrowsing Family    185.228.168.168 / 2a0d:2a00:1::"
+    ui_option 9 "OpenDNS            208.67.222.222 / 2620:119:35::35"
+    ui_option 10 "OpenDNS FamilyShield 208.67.222.123 / 2620:119:35::123"
+    ui_option 11 "Enter custom IPv4 and IPv6 resolver addresses"
+    read -r -p "Select DNS provider [1]: " choice
+    choice="${choice:-1}"
+    case "$choice" in
+        1) DNS_IPV4="1.1.1.1"; DNS_IPV6="2606:4700:4700::1111" ;;
+        2) DNS_IPV4="8.8.8.8"; DNS_IPV6="2001:4860:4860::8888" ;;
+        3) DNS_IPV4="9.9.9.9"; DNS_IPV6="2620:fe::fe" ;;
+        4) DNS_IPV4="94.140.14.14"; DNS_IPV6="2a10:50c0::ad1:ff" ;;
+        5) DNS_IPV4="94.140.14.15"; DNS_IPV6="2a10:50c0::bad1:ff" ;;
+        6) DNS_IPV4="185.228.168.9"; DNS_IPV6="2a0d:2a00:1::2" ;;
+        7) DNS_IPV4="185.228.168.10"; DNS_IPV6="2a0d:2a00:1::1" ;;
+        8) DNS_IPV4="185.228.168.168"; DNS_IPV6="2a0d:2a00:1::" ;;
+        9) DNS_IPV4="208.67.222.222"; DNS_IPV6="2620:119:35::35" ;;
+        10) DNS_IPV4="208.67.222.123"; DNS_IPV6="2620:119:35::123" ;;
+        11)
+            read -r -p "Custom IPv4 DNS resolver: " DNS_IPV4
+            read -r -p "Custom IPv6 DNS resolver: " DNS_IPV6
+            ;;
+        *) die "Select a DNS provider from 1 to 11." ;;
+    esac
+}
+
+prompt_server_settings() {
+    local detected_if4 detected_if6
+    detected_if4="$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+    detected_if6="$(ip -6 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+    [[ -n "$detected_if4" ]] || die "No IPv4 default route was found."
+    [[ -n "$detected_if6" ]] || die "Full dual-stack VPN service requires an IPv6 default route on the server."
+    read -r -p "Public IPv4 address or DNS name (use A/AAAA records for dual-stack clients): " REMOTE_HOST
+    [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
+        die "Enter a hostname or IPv4 address containing only letters, digits, dots, and hyphens."
+    read -r -p "OpenVPN UDP port [1194]: " VPN_PORT
+    VPN_PORT="${VPN_PORT:-1194}"
+    [[ "$VPN_PORT" =~ ^[0-9]{1,5}$ ]] && (( VPN_PORT >= 1 && VPN_PORT <= 65535 )) ||
+        die "Port must be from 1 to 65535."
+    select_dns_provider
+    python3 - "$DNS_IPV4" "$DNS_IPV6" <<'PY' || die "Enter valid IPv4 and IPv6 DNS resolvers."
+import ipaddress, sys
+ipaddress.IPv4Address(sys.argv[1])
+ipaddress.IPv6Address(sys.argv[2])
+PY
+    read -r -p "IPv4 internet-facing interface [${detected_if4}]: " WAN_IF4
+    WAN_IF4="${WAN_IF4:-$detected_if4}"
+    read -r -p "IPv6 internet-facing interface [${detected_if6}]: " WAN_IF6
+    WAN_IF6="${WAN_IF6:-$detected_if6}"
+    [[ "$WAN_IF4" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Invalid IPv4 interface name."
+    [[ "$WAN_IF6" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Invalid IPv6 interface name."
+    ip -4 route show default dev "$WAN_IF4" | grep -q '^default' ||
+        die "No IPv4 default route was found on $WAN_IF4."
+    ip -6 route show default dev "$WAN_IF6" | grep -q '^default' ||
+        die "No IPv6 default route was found on $WAN_IF6."
+}
+
+save_manager_settings() {
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+        "$REMOTE_HOST" "$VPN_PORT" "$DNS_IPV4" "$DNS_IPV6" "$WAN_IF4" "$WAN_IF6" >"$SETTINGS_FILE"
+    chmod 0600 "$SETTINGS_FILE"
+}
+
+load_manager_settings() {
+    local -a values
+    local detected_if6
+    mapfile -t values <"$SETTINGS_FILE"
+    (( ${#values[@]} == 4 || ${#values[@]} == 6 )) || die "Managed server settings are incomplete."
+    REMOTE_HOST="${values[0]}"
+    VPN_PORT="${values[1]}"
+    if (( ${#values[@]} == 6 )); then
+        DNS_IPV4="${values[2]}"
+        DNS_IPV6="${values[3]}"
+        WAN_IF4="${values[4]}"
+        WAN_IF6="${values[5]}"
+    else
+        DNS_IPV4="${values[2]}"
+        DNS_IPV6="2606:4700:4700::1111"
+        WAN_IF4="${values[3]}"
+        detected_if6="$(ip -6 route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+        WAN_IF6="${detected_if6:-$WAN_IF4}"
+    fi
+    [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
+        die "Managed server hostname setting is invalid."
+    [[ "$VPN_PORT" =~ ^[0-9]{1,5}$ ]] && (( VPN_PORT >= 1 && VPN_PORT <= 65535 )) ||
+        die "Managed server port setting is invalid."
+    python3 - "$DNS_IPV4" "$DNS_IPV6" <<'PY' || die "Managed DNS settings are invalid."
+import ipaddress, sys
+ipaddress.IPv4Address(sys.argv[1])
+ipaddress.IPv6Address(sys.argv[2])
+PY
+    [[ "$WAN_IF4" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Managed IPv4 interface setting is invalid."
+    [[ "$WAN_IF6" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]] || die "Managed IPv6 interface setting is invalid."
+}
+
+install_firewall_helper() {
+    local -a previous_values
+    cat >"$FIREWALL_HELPER" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+WAN_IF4='${WAN_IF4}'
+WAN_IF6='${WAN_IF6}'
+VPN4='${TUN_IPV4}'
+VPN6='${TUN_IPV6}'
+rule() {
+    local family="\$1" table="\$2" chain="\$3"
+    shift 3
+    if [[ "\$table" == "filter" ]]; then
+        if ! "\$family" -C "\$chain" "\$@" 2>/dev/null; then
+            "\$family" -I "\$chain" "\$@"
+        fi
+    elif ! "\$family" -t "\$table" -C "\$chain" "\$@" 2>/dev/null; then
+        "\$family" -t "\$table" -A "\$chain" "\$@"
+    fi
+}
+
+remove_rule() {
+    local family="\$1" table="\$2" chain="\$3"
+    shift 3
+    if [[ "\$table" == "filter" ]]; then
+        while "\$family" -C "\$chain" "\$@" 2>/dev/null; do
+            "\$family" -D "\$chain" "\$@"
+        done
+    else
+        while "\$family" -t "\$table" -C "\$chain" "\$@" 2>/dev/null; do
+            "\$family" -t "\$table" -D "\$chain" "\$@"
+        done
+    fi
+}
+
+case "\${1:-}" in
+    start)
+        rule iptables filter FORWARD -i tun0 -o "\$WAN_IF4" -s "\$VPN4" -j ACCEPT
+        rule iptables filter FORWARD -i "\$WAN_IF4" -o tun0 -d "\$VPN4" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+        rule iptables nat POSTROUTING -s "\$VPN4" -o "\$WAN_IF4" -j MASQUERADE
+        rule ip6tables filter FORWARD -i tun0 -o "\$WAN_IF6" -s "\$VPN6" -j ACCEPT
+        rule ip6tables filter FORWARD -i "\$WAN_IF6" -o tun0 -d "\$VPN6" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+        rule ip6tables nat POSTROUTING -s "\$VPN6" -o "\$WAN_IF6" -j MASQUERADE
+        ;;
+    stop)
+        remove_rule iptables filter FORWARD -i tun0 -o "\$WAN_IF4" -s "\$VPN4" -j ACCEPT
+        remove_rule iptables filter FORWARD -i "\$WAN_IF4" -o tun0 -d "\$VPN4" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+        remove_rule iptables nat POSTROUTING -s "\$VPN4" -o "\$WAN_IF4" -j MASQUERADE
+        if command -v ip6tables >/dev/null 2>&1; then
+            remove_rule ip6tables filter FORWARD -i tun0 -o "\$WAN_IF6" -s "\$VPN6" -j ACCEPT
+            remove_rule ip6tables filter FORWARD -i "\$WAN_IF6" -o tun0 -d "\$VPN6" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+            remove_rule ip6tables nat POSTROUTING -s "\$VPN6" -o "\$WAN_IF6" -j MASQUERADE
+        fi
+        ;;
+    *)
+        echo "Usage: \$0 start|stop" >&2
+        exit 2
+        ;;
+esac
+EOF
+    chmod 0750 "$FIREWALL_HELPER"
+
+    if [[ ! -e "$SYSCTL_STATE" ]]; then
+        printf '%s\n%s\n%s\n%s\n' \
+            "$(sysctl -n net.ipv4.ip_forward)" \
+            "$(sysctl -n net.ipv6.conf.all.forwarding)" \
+            "$(sysctl -n "net.ipv6.conf.${WAN_IF6}.accept_ra")" \
+            "$WAN_IF6" >"$SYSCTL_STATE"
+        chmod 0600 "$SYSCTL_STATE"
+    fi
+    cat > /etc/sysctl.d/90-openvpn-pq.conf <<EOF
+net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.${WAN_IF6}.accept_ra=2
+EOF
+    if ! sysctl --system >/dev/null; then
+        mapfile -t previous_values <"$SYSCTL_STATE"
+        sysctl -w "net.ipv4.ip_forward=${previous_values[0]}" >/dev/null || true
+        sysctl -w "net.ipv6.conf.all.forwarding=${previous_values[1]}" >/dev/null || true
+        sysctl -w "net.ipv6.conf.${WAN_IF6}.accept_ra=${previous_values[2]}" >/dev/null || true
+        rm -f /etc/sysctl.d/90-openvpn-pq.conf
+        die "Could not enable packet forwarding."
+    fi
+
+    cat >"/etc/systemd/system/openvpn-pq-firewall.service" <<EOF
+[Unit]
+Description=Firewall rules for OpenVPN PQ server
+Before=${SERVICE_NAME}.service
+
+[Service]
+Type=oneshot
+ExecStart=${FIREWALL_HELPER} start
+ExecStop=${FIREWALL_HELPER} stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_server_config() {
+    install -d -o root -g root -m 0750 "$CONFIG_DIR"
+    /usr/local/sbin/openvpn --genkey tls-crypt-v2-server "${CONFIG_DIR}/tls-crypt-v2.key"
+    chmod 0600 "${CONFIG_DIR}/tls-crypt-v2.key"
+
+    cat >"$SERVER_CONFIG" <<EOF
+port ${VPN_PORT}
+proto udp
+dev tun0
+topology subnet
+server 10.8.0.0 255.255.255.0
+server-ipv6 ${TUN_IPV6}
+
+ca ${PKI_DIR}/ca.crt
+cert ${PKI_DIR}/issued/server.crt
+key ${PKI_DIR}/private/server.key
+dh none
+crl-verify ${PKI_DIR}/crl.pem
+verify-client-cert require
+remote-cert-tls client
+
+tls-version-min 1.3
+tls-groups X25519MLKEM768
+tls-ciphersuites TLS_AES_256_GCM_SHA384
+data-ciphers AES-256-GCM
+tls-crypt-v2 ${CONFIG_DIR}/tls-crypt-v2.key
+
+auth-user-pass-verify ${AUTH_HELPER} via-file
+script-security 2
+
+keepalive 10 60
+persist-key
+persist-tun
+user nobody
+group ${GROUP_NAME}
+status /run/openvpn-pq/status.log 10
+status-version 3
+verb 3
+explicit-exit-notify 1
+EOF
+    chmod 0640 "$SERVER_CONFIG"
+}
+
+install_server_unit() {
+    cat >"/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=OpenVPN Community Edition (hybrid PQ profile)
+After=network-online.target openvpn-pq-firewall.service
+Wants=network-online.target
+Requires=openvpn-pq-firewall.service
+
+[Service]
+Type=simple
+RuntimeDirectory=openvpn-pq
+RuntimeDirectoryMode=0750
+Environment=LD_LIBRARY_PATH=${OPENSSL_LINK}/lib
+ExecStartPre=/bin/chown nobody:${GROUP_NAME} /run/openvpn-pq
+ExecStart=/usr/local/sbin/openvpn --config ${SERVER_CONFIG}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable openvpn-pq-firewall.service >/dev/null
+    systemctl enable "${SERVICE_NAME}.service" >/dev/null
+}
+
+password_prompt() {
+    local first second
+    while true; do
+        read -r -s -p "Password (minimum 14 characters): " first
+        printf '\n'
+        read -r -s -p "Confirm password: " second
+        printf '\n'
+        if [[ "$first" != "$second" ]]; then
+            warn "Passwords do not match."
+            continue
+        fi
+        if (( ${#first} < 14 || ${#first} > 1024 )); then
+            warn "Use a password between 14 and 1024 characters."
+            continue
+        fi
+        PASSWORD_VALUE="$first"
+        unset first second
+        return
+    done
+}
+
+write_client_profile() {
+    local name="$1"
+    local profile="${PROFILE_DIR}/${name}.ovpn"
+    local cert="${PKI_DIR}/issued/${name}.crt"
+    local key="${PKI_DIR}/private/${name}.key"
+    local tls_key="${CONFIG_DIR}/tls-crypt-v2-${name}.key"
+
+    /usr/local/sbin/openvpn --tls-crypt-v2 "${CONFIG_DIR}/tls-crypt-v2.key" \
+        --genkey tls-crypt-v2-client "$tls_key"
+    chmod 0600 "$tls_key"
+
+    umask 077
+    {
+        cat <<EOF
+client
+dev tun
+proto udp
+remote ${REMOTE_HOST} ${VPN_PORT}
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+verify-x509-name server name
+auth-nocache
+tls-version-min 1.3
+tls-groups X25519MLKEM768
+tls-ciphersuites TLS_AES_256_GCM_SHA384
+data-ciphers AES-256-GCM
+redirect-gateway def1 ipv6
+dhcp-option DNS ${DNS_IPV4}
+dhcp-option DNS ${DNS_IPV6}
+setenv opt block-outside-dns
+verb 3
+
+<auth-user-pass>
+${name}
+</auth-user-pass>
+<ca>
+EOF
+        cat "${PKI_DIR}/ca.crt"
+        printf '</ca>\n<cert>\n'
+        cat "$cert"
+        printf '</cert>\n<key>\n'
+        cat "$key"
+        printf '</key>\n<tls-crypt-v2>\n'
+        cat "$tls_key"
+        printf '</tls-crypt-v2>\n'
+    } >"$profile"
+    chmod 0600 "$profile"
+    if [[ "$PROFILE_OWNER" != "root" ]]; then
+        chown "$PROFILE_OWNER":"$(id -gn "$PROFILE_OWNER")" "$profile"
+    fi
+    printf 'Created client profile: %s\n' "$profile"
+}
+
+register_client() {
+    local name="$1"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] ||
+        die "Client name must be 1-32 letters, digits, dots, underscores, or hyphens; it must start with a letter or digit."
+    [[ ! -e "${PKI_DIR}/issued/${name}.crt" && ! -e "${PKI_DIR}/private/${name}.key" ]] ||
+        die "A certificate for '$name' already exists."
+
+    password_prompt
+    configure_easyrsa
+    export EASYRSA_REQ_CN="$name"
+    "$EASYRSA_BIN" --batch gen-req "$name" nopass
+    "$EASYRSA_BIN" --batch sign-req client "$name"
+    printf '%s\n%s\n' "$name" "$PASSWORD_VALUE" | "$AUTH_HELPER" add
+    unset PASSWORD_VALUE
+    write_client_profile "$name"
+}
+
+create_client() {
+    local name
+    read -r -p "Client name / username: " name
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]]; then
+        warn "Client name must be 1-32 letters, digits, dots, underscores, or hyphens and start with a letter or digit."
+        return
+    fi
+    if "$AUTH_HELPER" list | grep -Fxq "$name"; then
+        warn "Client '$name' already exists."
+        return
+    fi
+    register_client "$name"
+}
+
+reset_client_password() {
+    local name
+    read -r -p "Client username: " name
+    if ! "$AUTH_HELPER" list | grep -Fxq "$name"; then
+        warn "No client named '$name'."
+        return
+    fi
+    password_prompt
+    printf '%s\n%s\n' "$name" "$PASSWORD_VALUE" | "$AUTH_HELPER" set
+    unset PASSWORD_VALUE
+    systemctl restart "${SERVICE_NAME}.service"
+    info "Password updated. The client will be prompted for the new password on its next authentication."
+}
+
+remove_client() {
+    local name
+    read -r -p "Client username to revoke: " name
+    if ! "$AUTH_HELPER" list | grep -Fxq "$name"; then
+        warn "No client named '$name'."
+        return
+    fi
+    confirm "Revoke '$name', remove its password login, and delete its exported profile?" || return
+    configure_easyrsa
+    "$EASYRSA_BIN" --batch revoke "$name"
+    "$EASYRSA_BIN" --batch gen-crl
+    "$AUTH_HELPER" remove "$name"
+    rm -f -- "${PROFILE_DIR}/${name}.ovpn" \
+        "${CONFIG_DIR}/tls-crypt-v2-${name}.key" \
+        "${PKI_DIR}/private/${name}.key" \
+        "${PKI_DIR}/reqs/${name}.req"
+    systemctl restart "${SERVICE_NAME}.service"
+    info "Client '$name' has been revoked."
+}
+
+clients_menu() {
+    local choice name
+    while true; do
+        ui_header "CLIENT MANAGEMENT" "Identities, credentials and profile exports"
+        ui_option 1 "Create a client"
+        ui_option 2 "Revoke and remove a client"
+        ui_option 3 "Reset a client password"
+        ui_option 4 "List clients"
+        ui_option 5 "Re-export a client profile"
+        ui_option 0 "Back to the main menu"
+        printf '\n'
+        read -r -p "Select an option: " choice
+        case "$choice" in
+            1) create_client ;;
+            2) remove_client ;;
+            3) reset_client_password ;;
+            4) "$AUTH_HELPER" list ;;
+            5)
+                read -r -p "Client username: " name
+                if ! "$AUTH_HELPER" list | grep -Fxq "$name"; then
+                    warn "No client named '$name'."
+                    continue
+                fi
+                write_client_profile "$name"
+                ;;
+            0) return ;;
+            *) warn "Choose one of the listed options." ;;
+        esac
+    done
+}
+
+update_openvpn() {
+    build_openvpn
+    systemctl restart "${SERVICE_NAME}.service"
+    systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
+}
+
+update_server() {
+    confirm "Update Debian/Ubuntu packages, OpenSSL, OpenVPN, then restart the VPN?" || return
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get upgrade -y
+    unset DEBIAN_FRONTEND
+    build_openssl
+    build_openvpn
+    systemctl daemon-reload
+    systemctl restart "${SERVICE_NAME}.service"
+}
+
+show_connections() {
+    systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
+    printf '\nRecent OpenVPN status file:\n'
+    if [[ -r /run/openvpn-pq/status.log ]]; then
+        cat /run/openvpn-pq/status.log
+    else
+        printf 'No status file is available; is the service running?\n'
+    fi
+}
+
+uninstall_server() {
+    local answer name client_names
+    printf '\nThis stops and removes the managed service and firewall rules. Client profiles are retained.\n'
+    confirm "Continue with OpenVPN PQ server uninstall?" || return
+    client_names="$("$AUTH_HELPER" list 2>/dev/null || true)"
+    systemctl disable --now "${SERVICE_NAME}.service" 2>/dev/null || true
+    systemctl disable --now openvpn-pq-firewall.service 2>/dev/null || true
+    "$FIREWALL_HELPER" stop 2>/dev/null || true
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+        warn "The installer did not change UFW; review its UDP/${VPN_PORT} rule yourself."
+    fi
+    rm -f -- \
+        "/etc/systemd/system/${SERVICE_NAME}.service" \
+        /etc/systemd/system/openvpn-pq-firewall.service \
+        /etc/sysctl.d/90-openvpn-pq.conf \
+        "$FIREWALL_HELPER" "$AUTH_HELPER" \
+        "$SERVER_CONFIG" "$SETTINGS_FILE" "${CONFIG_DIR}/tls-crypt-v2.key"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] || continue
+        rm -f -- "${CONFIG_DIR}/tls-crypt-v2-${name}.key"
+    done <<<"$client_names"
+    if [[ -r "$SYSCTL_STATE" ]]; then
+        local -a previous_values
+        mapfile -t previous_values <"$SYSCTL_STATE"
+        if (( ${#previous_values[@]} == 2 )) &&
+           [[ "${previous_values[0]}" =~ ^[01]$ && "${previous_values[1]}" =~ ^[01]$ ]]; then
+            sysctl -w "net.ipv4.ip_forward=${previous_values[0]}" >/dev/null
+            sysctl -w "net.ipv6.conf.all.forwarding=${previous_values[1]}" >/dev/null
+        elif (( ${#previous_values[@]} == 4 )) &&
+             [[ "${previous_values[0]}" =~ ^[01]$ &&
+                "${previous_values[1]}" =~ ^[01]$ &&
+                "${previous_values[2]}" =~ ^[0-2]$ &&
+                "${previous_values[3]}" =~ ^[A-Za-z0-9_.:-]{1,32}$ ]]; then
+            sysctl -w "net.ipv4.ip_forward=${previous_values[0]}" >/dev/null
+            sysctl -w "net.ipv6.conf.all.forwarding=${previous_values[1]}" >/dev/null
+            sysctl -w "net.ipv6.conf.${previous_values[3]}.accept_ra=${previous_values[2]}" >/dev/null
+        fi
+        rm -f -- "$SYSCTL_STATE"
+    fi
+    systemctl daemon-reload
+    systemctl reset-failed "${SERVICE_NAME}.service" openvpn-pq-firewall.service
+
+    read -r -p "Also remove server certificates, passwords, and the custom OpenSSL/OpenVPN builds? Type REMOVE to confirm: " answer
+    if [[ "$answer" == "REMOVE" ]]; then
+        local openssl_version
+        openssl_version="$(cat "${BASE_DIR}/openssl.version" 2>/dev/null || true)"
+        rm -rf -- "$PKI_DIR" /var/lib/openvpn-pq
+        rm -f -- "$OPENSSL_LINK" "${BASE_DIR}/openssl.version"
+        if [[ "$openssl_version" =~ ^[0-9][A-Za-z0-9._-]*$ ]]; then
+            rm -rf -- "${BASE_DIR}/openssl-${openssl_version}"
+        fi
+        rm -f -- "${BASE_DIR}/openvpn.version"
+        rm -f -- /usr/local/sbin/openvpn
+    fi
+    info "Managed server removed. Exported profiles remain in ${PROFILE_DIR}."
+}
+
+server_menu() {
+    local choice
+    while true; do
+        ui_header "SERVER CONTROL" "Service, updates, health and diagnostics"
+        ui_option 1 "Update OpenVPN Community Edition"
+        ui_option 2 "Update OS packages, OpenSSL and OpenVPN"
+        ui_option 3 "Restart the VPN service"
+        ui_option 4 "View service status and connections"
+        ui_option 5 "Follow live service logs"
+        ui_option 6 "Uninstall the managed server"
+        ui_option 0 "Back to the main menu"
+        printf '\n'
+        read -r -p "Select an option: " choice
+        case "$choice" in
+            1) update_openvpn ;;
+            2) update_server ;;
+            3) systemctl restart "${SERVICE_NAME}.service" ;;
+            4) show_connections ;;
+            5) journalctl -fu "${SERVICE_NAME}.service" ;;
+            6) uninstall_server; return ;;
+            0) return ;;
+            *) warn "Choose one of the listed options." ;;
+        esac
+    done
+}
+
+is_hybrid_pq_configured() {
+    local linked_libraries
+    [[ -x "${OPENSSL_LINK}/bin/openssl" &&
+       -x /usr/local/sbin/openvpn &&
+       -f "$SERVER_CONFIG" &&
+       -f "$SETTINGS_FILE" &&
+       -f "/etc/systemd/system/${SERVICE_NAME}.service" ]] || return 1
+    linked_libraries="$(ldd /usr/local/sbin/openvpn 2>/dev/null)" || return 1
+    grep -F 'libssl.so' <<<"$linked_libraries" | grep -Fq "${BASE_DIR}/openssl-" || return 1
+    grep -F 'libcrypto.so' <<<"$linked_libraries" | grep -Fq "${BASE_DIR}/openssl-" || return 1
+    [[ "$(grep -c '^tls-groups ' "$SERVER_CONFIG")" -eq 1 ]] || return 1
+    grep -Fxq 'tls-version-min 1.3' "$SERVER_CONFIG" &&
+        grep -Fxq 'tls-groups X25519MLKEM768' "$SERVER_CONFIG" &&
+        grep -Fxq 'tls-ciphersuites TLS_AES_256_GCM_SHA384' "$SERVER_CONFIG" &&
+        grep -Fxq 'data-ciphers AES-256-GCM' "$SERVER_CONFIG" &&
+        grep -Fxq "server-ipv6 ${TUN_IPV6}" "$SERVER_CONFIG" &&
+        grep -Fxq "auth-user-pass-verify ${AUTH_HELPER} via-file" "$SERVER_CONFIG" &&
+        grep -Fxq 'verify-client-cert require' "$SERVER_CONFIG" &&
+        [[ -s "${PKI_DIR}/issued/server.crt" && -s "${PKI_DIR}/crl.pem" ]] &&
+        [[ -x "$AUTH_HELPER" && -r "$AUTH_DB" ]] &&
+        /usr/local/sbin/openvpn --show-groups 2>/dev/null |
+            grep -Fq 'X25519MLKEM768' &&
+        "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups 2>/dev/null |
+            grep -Fxq 'X25519MLKEM768'
+}
+
+install_new_server() {
+    [[ ! -e "$SERVER_CONFIG" ]] ||
+        die "An unmanaged OpenVPN server config already exists at $SERVER_CONFIG. Back it up and remove it explicitly before installing."
+    if systemctl list-units --type=service --state=active --no-legend 'openvpn*' 2>/dev/null | grep -q .; then
+        die "An OpenVPN service is already active. Stop or migrate it before installing this managed server."
+    fi
+    [[ ! -e /usr/local/sbin/openvpn || -f "${BASE_DIR}/openvpn.version" ]] ||
+        die "An unmanaged /usr/local/sbin/openvpn already exists. Remove or migrate it explicitly before installing."
+
+    profile_location
+    install_prerequisites
+    prompt_server_settings
+    install -d -o root -g root -m 0755 "$BASE_DIR"
+    build_openssl
+    build_openvpn
+    "${OPENSSL_LINK}/bin/openssl" list -tls1_3 -tls-groups |
+        grep -Fxq 'X25519MLKEM768' ||
+        die "Required hybrid TLS group is not available."
+
+    install -d -o root -g root -m 0750 "$CONFIG_DIR"
+    save_manager_settings
+    initialize_pki
+    create_auth_helper
+    install_firewall_helper
+    write_server_config
+    install_server_unit
+
+    install -d -o "$(id -u "$PROFILE_OWNER")" -g "$(id -gn "$PROFILE_OWNER")" -m 0700 "$PROFILE_DIR"
+    info "Create the initial 'default' client"
+    if "$AUTH_HELPER" list | grep -Fxq default; then
+        write_client_profile default
+    else
+        register_client default
+    fi
+    systemctl daemon-reload
+    systemctl enable --now openvpn-pq-firewall.service
+    systemctl enable --now "${SERVICE_NAME}.service"
+
+    if [[ "${PROFILE_OWNER}" != "root" ]]; then
+        chmod 0600 "${PROFILE_DIR}/default.ovpn"
+    fi
+    info "Hybrid PQ OpenVPN server installed."
+    printf 'Client profile: %s/default.ovpn\n' "$PROFILE_DIR"
+    printf 'Allow incoming UDP/%s over IPv4 and IPv6 in the host/cloud firewall as needed.\n' "$VPN_PORT"
+    printf 'Full IPv6 egress depends on the configured IPv6 WAN interface and its upstream route.\n'
+    printf 'Use an OpenVPN client with OpenSSL support for X25519MLKEM768 and TLS 1.3.\n'
+    printf 'Hybrid key exchange is enforced; RSA certificates are classical authentication, not PQ signatures.\n'
+    systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
+}
+
+main_menu() {
+    local choice
+    while true; do
+        ui_header "PQ OPENVPN // CONTROL PANEL" "Hybrid PQ key exchange  |  TLS 1.3  |  Dual-stack tunnel"
+        ui_option 1 "Client management"
+        ui_option 2 "Server control"
+        ui_option 0 "Exit"
+        printf '\n'
+        read -r -p "Select an option: " choice
+        case "$choice" in
+            1) clients_menu ;;
+            2) server_menu ;;
+            0) exit 0 ;;
+            *) warn "Choose one of the listed options." ;;
+        esac
+    done
+}
+
+main() {
+    require_root "$@"
+    check_os
+    exec 9>/run/lock/pq-openvpn-manager.lock
+    flock -n 9 || die "Another OpenVPN PQ manager operation is running."
+    mkdir -p "$BASE_DIR"
+
+    if is_hybrid_pq_configured; then
+        load_manager_settings
+        profile_location
+        main_menu
+        return
+    fi
+
+    if [[ -e "$SERVER_CONFIG" ]]; then
+        die "An OpenVPN config exists but is not verified as this script's hybrid-PQ setup. No files were changed."
+    fi
+
+    ui_header "INSTALL // HYBRID PQ VPN" "Debian and Ubuntu  |  OpenVPN Community Edition"
+    printf '  %bKey exchange%b  X25519MLKEM768 only; classical fallback disabled\n' "$UI_BOLD" "$UI_RESET"
+    printf '  %bTransport%b     TLS 1.3; certificate + username/password auth\n' "$UI_BOLD" "$UI_RESET"
+    printf '  %bRouting%b       Full-tunnel IPv4 and IPv6, dual-stack DNS\n' "$UI_BOLD" "$UI_RESET"
+    printf '  %bPrerequisite%b  Server needs IPv4 and IPv6 default routes\n\n' "$UI_BOLD" "$UI_RESET"
+    confirm "Install the managed OpenVPN server?" || exit 0
+    install_new_server
+    main_menu
+}
+
+main "$@"
