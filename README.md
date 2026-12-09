@@ -45,7 +45,15 @@ An interactive Bash installer and management tool for a dual-stack OpenVPN Commu
 | Password verifier | Per-user random salt and PBKDF2-HMAC-SHA-512 with 600,000 iterations |
 | Control-channel protection | Per-client `tls-crypt-v2` key |
 
-The installer detects the Debian/Ubuntu distribution and evaluates its installed OpenSSL against the supported LTS series listed by the OpenSSL project. It uses that system OpenSSL only when it also exposes `X25519MLKEM768`; otherwise it downloads and builds the latest release from the newest LTS series. When system OpenSSL is selected, the installer tries the distro OpenVPN package first. It accepts that binary only if it uses the OpenSSL backend, dynamically links to the selected OpenSSL libraries, and accepts a test configuration containing `tls-groups X25519MLKEM768`. If any check fails, it builds the latest OpenVPN release from source against the selected OpenSSL. A separately built OpenSSL cannot be used with the distro binary, so that path goes directly to the source build. OpenVPN applies the configured TLS group when it initializes TLS; its `--show-groups` output only lists built-in EC curves and is not a reliable check for X25519 or hybrid groups. Re-run detection checks the selected binary, its OpenSSL linkage, the directive parser, and the server's TLS settings.
+### Build selection and fallbacks
+
+The installer selects OpenSSL first, then OpenVPN:
+
+1. **OpenSSL:** Keep the distro-provided OpenSSL only if its version belongs to an upstream-supported LTS series and it exposes `X25519MLKEM768`. Otherwise, download and compile the latest upstream OpenSSL LTS release, verifying its published SHA-256 digest. If the selected OpenSSL does not expose the hybrid group, installation stops; no classical TLS-group fallback is used.
+2. **OpenVPN:** If the selected OpenSSL is the distro library, install the current `openvpn` package candidate from the configured apt repositories first. Use that binary only if it reports the OpenSSL backend, dynamically links to the same `libssl` and `libcrypto` as the selected system OpenSSL, and accepts a test configuration with `tls-groups X25519MLKEM768`.
+3. **OpenVPN source fallback:** If the repo package is unavailable or fails any check, compile the latest OpenVPN Community Edition release against the selected OpenSSL and verify its linkage and `tls-groups` option parsing. If a custom OpenSSL was built in step 1, skip the distro OpenVPN binary and compile OpenVPN from source against that custom library. Source download integrity is verified using the release's published SHA-256 digest; if the source build fails its checks, installation stops.
+
+The package checks confirm the selected OpenSSL exposes the hybrid group and that OpenVPN uses that library and accepts the directive. They do **not** perform a client-server TLS handshake during candidate selection. OpenVPN's `--show-groups` output lists built-in EC curves only, so it is not used as a hybrid-group capability test. On later runs, the manager rechecks the selected binary, its OpenSSL linkage, directive parsing, and the server's TLS settings.
 
 ## Requirements
 
@@ -77,8 +85,8 @@ The installer:
 1. Collects the public endpoint, UDP port, DNS provider, IPv4/IPv6 WAN interfaces, and initial `default` client password. It checks that the endpoint resolves to an address detected on the server; if validation fails, it clearly asks whether to proceed anyway.
 2. Displays a configuration summary and asks for final confirmation before changing the system.
 3. Installs build and runtime prerequisites using `apt`.
-4. Checks the distro OpenSSL version and hybrid-group support. It reuses the system package only if it is from an upstream-supported OpenSSL LTS series and supports `X25519MLKEM768`; otherwise it downloads and builds the latest LTS release. The upstream release digest is verified.
-5. Tries the distro OpenVPN package first when the selected OpenSSL is the distro library. It checks the package's TLS backend, linkage, and `tls-groups` directive parsing. If any check fails—or a separately built OpenSSL was selected—it builds the latest OpenVPN release from source against that OpenSSL and verifies the linkage.
+4. Selects OpenSSL: reuse the distro package only if it belongs to a supported LTS series and exposes `X25519MLKEM768`; otherwise build the latest OpenSSL LTS release from source and verify its digest.
+5. Selects OpenVPN: try the apt repository candidate when using distro OpenSSL and verify its backend, library linkage, and `tls-groups` directive parsing. If it is unavailable or fails a check—or if OpenSSL was built separately—build OpenVPN from source against the selected OpenSSL and verify its digest and linkage. See [Build selection and fallbacks](#build-selection-and-fallbacks) for the complete decision flow and check scope.
 6. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
 7. Writes the default client's profile under `~/openvpn-client-profiles`.
 
