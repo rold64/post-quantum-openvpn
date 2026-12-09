@@ -511,8 +511,102 @@ validate_server_routes() {
         die "No IPv6 default route was found on $WAN_IF6."
 }
 
+lookup_public_ip() {
+    local family="$1" url curl_family address
+    case "$family" in
+        4) url="https://api.ipify.org"; curl_family="--ipv4" ;;
+        6) url="https://api6.ipify.org"; curl_family="--ipv6" ;;
+        *) return 1 ;;
+    esac
+
+    if command -v curl >/dev/null 2>&1; then
+        address="$(curl "$curl_family" --fail --silent --connect-timeout 4 --max-time 8 "$url" 2>/dev/null)" ||
+            return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        address="$(python3 - "$family" "$url" <<'PY' 2>/dev/null
+import ipaddress, sys, urllib.request
+
+with urllib.request.urlopen(sys.argv[2], timeout=8) as response:
+    value = response.read(128).decode("ascii").strip()
+address = ipaddress.ip_address(value)
+if address.version != int(sys.argv[1]):
+    raise SystemExit(1)
+print(address)
+PY
+)" || return 1
+    else
+        return 2
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$family" "$address" <<'PY' >/dev/null 2>&1 || return 1
+import ipaddress, sys
+if ipaddress.ip_address(sys.argv[2]).version != int(sys.argv[1]):
+    raise SystemExit(1)
+PY
+    elif [[ "$family" == 4 ]]; then
+        [[ "$address" =~ ^[0-9.]+$ ]] || return 1
+    else
+        [[ "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    fi
+    printf '%s\n' "$address"
+}
+
+address_is_in_list() {
+    local wanted="$1" address
+    shift
+    for address in "$@"; do
+        [[ "$address" == "$wanted" ]] && return 0
+    done
+    return 1
+}
+
+validate_server_endpoint() {
+    local family address public_address needs_public resolved_any=0
+    local -a endpoint_addresses local_addresses
+    command -v getent >/dev/null 2>&1 || return 2
+
+    for family in 4 6; do
+        mapfile -t endpoint_addresses < <(
+            getent "ahostsv${family}" "$REMOTE_HOST" 2>/dev/null |
+                awk '!seen[$1]++ {print $1}'
+        )
+        ((${#endpoint_addresses[@]})) || continue
+        resolved_any=1
+
+        local_addresses=()
+        if command -v ip >/dev/null 2>&1; then
+            mapfile -t local_addresses < <(
+                ip "-${family}" -o addr show scope global 2>/dev/null |
+                    awk '{address=$4; sub(/\/.*/, "", address); if (address != "") print address}' |
+                    sort -u
+            )
+        fi
+
+        needs_public=0
+        for address in "${endpoint_addresses[@]}"; do
+            if ! address_is_in_list "$address" "${local_addresses[@]}"; then
+                needs_public=1
+                break
+            fi
+        done
+
+        public_address=""
+        if (( needs_public )); then
+            public_address="$(lookup_public_ip "$family")" || return 2
+        fi
+
+        for address in "${endpoint_addresses[@]}"; do
+            address_is_in_list "$address" "${local_addresses[@]}" && continue
+            [[ "$address" == "$public_address" ]] || return 1
+        done
+    done
+
+    (( resolved_any )) || return 1
+}
+
 prompt_server_settings() {
-    local detected_if4 detected_if6
+    local detected_if4 detected_if6 endpoint_status
     detected_if4=""
     detected_if6=""
     if command -v ip >/dev/null 2>&1; then
@@ -523,9 +617,25 @@ prompt_server_settings() {
     else
         warn "iproute2 is not installed yet; enter both WAN interfaces manually. Routes will be validated after prerequisites are installed."
     fi
-    read -r -p "Public IPv4 address or DNS name: " REMOTE_HOST
-    [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
-        die "Enter a hostname or IPv4 address containing only letters, digits, dots, and hyphens."
+    while true; do
+        read -r -p "Public IPv4 address or DNS name: " REMOTE_HOST
+        [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
+            die "Enter a hostname or IPv4 address containing only letters, digits, dots, and hyphens."
+        if validate_server_endpoint; then
+            break
+        else
+            endpoint_status=$?
+        fi
+        if (( endpoint_status == 1 )); then
+            if [[ "$REMOTE_HOST" =~ [A-Za-z] ]]; then
+                warn "The DNS name does not currently point to this server's detected public address. Wait for DNS propagation or cross-check the DNS name, then try again."
+            else
+                warn "The supplied IP address does not match this server's detected public address. Check it and try again."
+            fi
+        else
+            die "Could not verify the endpoint. Ensure the server has working outbound HTTPS and curl or Python 3, then try again."
+        fi
+    done
     read -r -p "OpenVPN UDP port [1194]: " VPN_PORT
     VPN_PORT="${VPN_PORT:-1194}"
     [[ "$VPN_PORT" =~ ^[0-9]{1,5}$ ]] && (( VPN_PORT >= 1 && VPN_PORT <= 65535 )) ||
