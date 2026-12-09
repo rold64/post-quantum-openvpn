@@ -562,14 +562,21 @@ address_is_in_list() {
 }
 
 validate_server_endpoint() {
-    local family address public_address needs_public resolved_any=0
+    local family address public_address needs_public resolved_any=0 is_ipv4_literal=0
     local -a endpoint_addresses local_addresses
     command -v getent >/dev/null 2>&1 || return 2
+    [[ "$REMOTE_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && is_ipv4_literal=1
 
     for family in 4 6; do
+        if [[ "$family" == 6 && "$is_ipv4_literal" == 1 ]]; then
+            continue
+        fi
         mapfile -t endpoint_addresses < <(
             getent "ahostsv${family}" "$REMOTE_HOST" 2>/dev/null |
-                awk '!seen[$1]++ {print $1}'
+                awk -v family="$family" '
+                    family == 6 && tolower($1) ~ /^::ffff:/ {next}
+                    !seen[$1]++ {print $1}
+                '
         )
         ((${#endpoint_addresses[@]})) || continue
         resolved_any=1
@@ -633,8 +640,12 @@ prompt_server_settings() {
                 warn "The supplied IP address does not match this server's detected public address. Check it and try again."
             fi
         else
-            die "Could not verify the endpoint. Ensure the server has working outbound HTTPS and curl or Python 3, then try again."
+            warn "Could not verify the endpoint. The server may not have working outbound HTTPS, or the required lookup tools may be unavailable."
         fi
+        if confirm "Proceed with this endpoint despite failed validation?"; then
+            break
+        fi
+        info "Enter the endpoint again, or choose to proceed when prompted."
     done
     read -r -p "OpenVPN UDP port [1194]: " VPN_PORT
     VPN_PORT="${VPN_PORT:-1194}"

@@ -55,7 +55,7 @@ The script checks the installed OpenVPN binary's hybrid-group support and verifi
 - IPv4 **and IPv6** default routes on the server. The installer refuses a new installation without both.
 - `ip6tables` with IPv6 NAT/MASQUERADE support.
 - An internet-reachable public IPv4 address or DNS name for clients. For clients that should connect over either address family, use a DNS name with reachable A and AAAA records.
-- Endpoint validation may use `ipify.org` over outbound HTTPS to identify the server's public address when it is not assigned directly to a local interface. In that case, `curl` or Python 3 must already be available; otherwise setup stops before package changes. This check assumes the outbound public address matches the inbound VPN endpoint, so asymmetric NAT may cause a valid endpoint to be rejected.
+- Endpoint validation may use `ipify.org` over outbound HTTPS to identify the server's public address when it is not assigned directly to a local interface. In that case, `curl` or Python 3 must already be available. This check assumes the outbound public address matches the inbound VPN endpoint, so asymmetric NAT may cause a valid endpoint to fail validation; the installer explains the failure and asks whether to proceed anyway.
 - Permission to allow the chosen OpenVPN UDP port (default `1194`) through the host and cloud/network firewalls.
 
 The installer detects the default IPv4 and IPv6 egress interfaces and asks you to confirm them; it supports different interfaces for each family. A default route is necessary but does not prove that the provider or upstream network permits end-to-end IPv6 traffic.
@@ -73,7 +73,7 @@ sudo ./pq-openvpn.sh
 
 The installer:
 
-1. Collects the public endpoint, UDP port, DNS provider, IPv4/IPv6 WAN interfaces, and initial `default` client password. It checks that the endpoint resolves to an address detected on the server.
+1. Collects the public endpoint, UDP port, DNS provider, IPv4/IPv6 WAN interfaces, and initial `default` client password. It checks that the endpoint resolves to an address detected on the server; if validation fails, it clearly asks whether to proceed anyway.
 2. Displays a configuration summary and asks for final confirmation before changing the system.
 3. Installs build and runtime prerequisites using `apt`.
 4. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
