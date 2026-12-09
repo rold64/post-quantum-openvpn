@@ -88,7 +88,7 @@ The installer:
 4. Selects OpenSSL: reuse the distro package only if it belongs to a supported LTS series and exposes `X25519MLKEM768`; otherwise build the latest OpenSSL LTS release from source and verify its digest.
 5. Selects OpenVPN: try the apt repository candidate when using distro OpenSSL and verify its backend, library linkage, and `tls-groups` directive parsing. If it is unavailable or fails a check—or if OpenSSL was built separately—build OpenVPN from source against the selected OpenSSL and verify its digest and linkage. See [Build selection and fallbacks](#build-selection-and-fallbacks) for the complete decision flow and check scope.
 6. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
-7. Writes the default client's profile under `~/openvpn-client-profiles`.
+7. Writes the default client's profile under `~/openvpn-client-profiles`, displays a successful-installation message with the profiles folder, and exits. Re-run the script to open the CONTROL PANEL.
 
 The script is interactive; it does not offer a non-interactive configuration mode.
 
@@ -139,7 +139,7 @@ DNS behavior depends on the client application and operating system honoring Ope
 
 ## Management menus
 
-Run the same script again. If it detects the managed hybrid-PQ installation, it opens the management menus instead of reinstalling.
+After a successful installation, the script exits and tells you to run it again to open the **CONTROL PANEL**. On a later run, if it detects the managed hybrid-PQ installation, it opens the management menus instead of reinstalling.
 
 ### Client management
 

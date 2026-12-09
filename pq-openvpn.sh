@@ -1633,7 +1633,10 @@ main() {
         exit 0
     fi
     install_new_server
-    main_menu
+    ui_header "INSTALLATION SUCCESSFUL" "Hybrid PQ OpenVPN server is ready"
+    printf '  Client profiles folder: %s\n\n' "$PROFILE_DIR"
+    printf 'Run this script again to open the CONTROL PANEL.\n'
+    exit 0
 }
 
 main "$@"
