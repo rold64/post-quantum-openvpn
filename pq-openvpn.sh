@@ -129,6 +129,10 @@ install_prerequisites() {
         die "The installed ip6tables does not support IPv6 NAT (MASQUERADE)."
     getent group "$GROUP_NAME" >/dev/null || die "Required system group '$GROUP_NAME' is missing."
 
+    resolve_easyrsa
+}
+
+resolve_easyrsa() {
     EASYRSA_BIN="$(command -v easyrsa || true)"
     if [[ -z "$EASYRSA_BIN" && -x /usr/share/easy-rsa/easyrsa ]]; then
         EASYRSA_BIN="/usr/share/easy-rsa/easyrsa"
@@ -753,6 +757,7 @@ PY
 }
 
 configure_easyrsa() {
+    resolve_easyrsa
     export EASYRSA_PKI="$PKI_DIR"
     export EASYRSA_BATCH=1
     export EASYRSA_ALGO=rsa
