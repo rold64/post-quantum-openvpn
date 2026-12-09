@@ -523,7 +523,7 @@ prompt_server_settings() {
     else
         warn "iproute2 is not installed yet; enter both WAN interfaces manually. Routes will be validated after prerequisites are installed."
     fi
-    read -r -p "Public IPv4 address or DNS name (use A/AAAA records for dual-stack clients): " REMOTE_HOST
+    read -r -p "Public IPv4 address or DNS name: " REMOTE_HOST
     [[ "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
         die "Enter a hostname or IPv4 address containing only letters, digits, dots, and hyphens."
     read -r -p "OpenVPN UDP port [1194]: " VPN_PORT
