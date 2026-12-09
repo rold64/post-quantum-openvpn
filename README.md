@@ -60,9 +60,11 @@ The installer detects the default IPv4 and IPv6 egress interfaces and asks you t
 
 ## Install
 
-Make the script executable if needed, then run it as root:
+Clone the repository, enter its directory, make the script executable, and run it:
 
 ```bash
+git clone https://github.com/rold64/post-quantum-openvpn.git
+cd post-quantum-openvpn
 chmod +x pq-openvpn.sh
 sudo ./pq-openvpn.sh
 ```
