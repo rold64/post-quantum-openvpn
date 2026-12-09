@@ -1130,7 +1130,7 @@ main() {
         die "An OpenVPN config exists but is not verified as this script's hybrid-PQ setup. No files were changed."
     fi
 
-    ui_header "INSTALL // HYBRID PQ VPN" "Debian and Ubuntu  |  OpenVPN Community Edition"
+    ui_header "INSTALL // HYBRID PQ VPN" "${PRETTY_NAME:-${ID:-Linux}}  |  OpenVPN Community Edition"
     printf '  %bKey exchange%b  X25519MLKEM768 only; classical fallback disabled\n' "$UI_BOLD" "$UI_RESET"
     printf '  %bTransport%b     TLS 1.3; certificate + username/password auth\n' "$UI_BOLD" "$UI_RESET"
     printf '  %bRouting%b       Full-tunnel IPv4 and IPv6, dual-stack DNS\n' "$UI_BOLD" "$UI_RESET"
