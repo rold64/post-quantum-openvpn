@@ -1,4 +1,4 @@
-# Hybrid PQ OpenVPN Manager
+# Hybrid PQ OpenVPN Installer & Admin Tool
 
 An interactive Bash installer and management tool for a dual-stack OpenVPN Community Edition server on Debian and Ubuntu. It builds OpenSSL and OpenVPN from their latest eligible upstream releases, requires the hybrid `X25519MLKEM768` TLS group, and creates client profiles with certificate and username/password authentication.
 
