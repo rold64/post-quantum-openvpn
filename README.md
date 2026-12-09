@@ -78,7 +78,7 @@ The installer:
 4. Downloads and builds OpenSSL and OpenVPN from their latest eligible upstream releases, checking SHA-256 release digests.
 5. Verifies that the hybrid TLS group is available and refuses to proceed if it is not.
 6. Creates the certificate authority, server identity, authentication helper, firewall rules, and systemd services.
-7. Writes the default client's profile under `~/vpn-profiles`.
+7. Writes the default client's profile under `~/openvpn-client-profiles`.
 
 The script is interactive; it does not offer a non-interactive configuration mode.
 
@@ -157,7 +157,7 @@ Uninstall retains exported client profiles by default. A separate confirmation (
 | Purpose | Location |
 |---|---|
 | Installer and manager | `pq-openvpn.sh` |
-| Client profiles | `~/vpn-profiles/*.ovpn` (home of the user invoking `sudo`) |
+| Client profiles | `~/openvpn-client-profiles/*.ovpn` (home of the user invoking `sudo`) |
 | OpenVPN server config and PKI | `/etc/openvpn/server/` |
 | Saved endpoint, DNS, and interface settings | `/etc/openvpn/server/manager.env` |
 | Client password hashes | `/var/lib/openvpn-pq/users.json` |
